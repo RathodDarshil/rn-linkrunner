@@ -357,6 +357,20 @@ class LinkrunnerModule(private val reactContext: ReactApplicationContext) : Reac
         }
     }
 
+    // Runs on the bridge thread, not moduleScope, so the value is set before a following init reads it.
+    @ReactMethod
+    fun setPreinstallAttribution(campaign: String, partner: String?, siteId: String?) {
+        try {
+            linkrunnerSDK.setPreinstallAttribution(campaign, partner, siteId)
+
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "Linkrunner: Preinstall attribution set")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to set preinstall attribution", e)
+        }
+    }
+
     private fun toConsentStatus(value: String?): ConsentStatus = when (value) {
         "granted" -> ConsentStatus.GRANTED
         "denied" -> ConsentStatus.DENIED

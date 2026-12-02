@@ -28,7 +28,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/trackEvent.test.js test/init.test.js",
+    "test": "node --test test/trackEvent.test.js test/init.test.js test/preinstall.test.js",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "clean": "del-cli lib",
     "prepare": "bob build",
