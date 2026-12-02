@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.4.0] - 2026-12-02
+
+### Added
+
+- `setPreinstallAttribution(campaign, partner?, siteId?)` attributes an install to a preload partner campaign, for apps preinstalled by a phone maker or carrier. Call it before `init`. A blank campaign is ignored with a warning. Android only: on iOS the call does nothing and does not throw.
+- Android: the bundled SDK also reads OEM preload markers on `init` by itself (system properties, preload config files and manifest meta-data), so preloads set up by the phone maker are attributed with no app code. Set the `LR_PREINSTALL_DISABLED` manifest meta-data to `true` to turn it off.
+
+### Changed
+
+- Bundles native Android SDK `io.linkrunner:android-sdk:5.4.0`. Run a native rebuild after upgrading. iOS is unchanged (`LinkrunnerKit 5.3.1`).
+
 ## [4.3.1] - 2026-11-24
 
 ### Added
