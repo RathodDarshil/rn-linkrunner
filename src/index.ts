@@ -382,16 +382,16 @@ class Linkrunner {
   }
 
   /**
-   * Attribute this install to a preload partner campaign, for apps preinstalled on
-   * devices by a phone maker or carrier. Call it before `init`. A blank campaign is
-   * ignored. Android only: on iOS this does nothing.
+   * Attribute this install to a preload partner (the phone maker or carrier that
+   * preinstalled the app), with an optional campaign and site. Call it before `init`.
+   * A missing or blank partner is ignored. Android only: on iOS this does nothing.
    *
    * @example
-   * linkrunner.setPreinstallAttribution('oem_campaign', 'partner_id', 'site_id');
+   * linkrunner.setPreinstallAttribution('partner_id', 'oem_campaign', 'site_id');
    */
   setPreinstallAttribution(
-    campaign: string,
-    partner?: string,
+    partner: string,
+    campaign?: string,
     siteId?: string
   ): void {
     try {
@@ -399,24 +399,23 @@ class Linkrunner {
         return;
       }
 
-      // Native takes a non-null campaign string; anything else would fail in the bridge.
-      if (typeof campaign !== 'string') {
+      if (typeof partner !== 'string' || partner.trim() === '') {
         console.warn(
-          'Linkrunner: setPreinstallAttribution ignored, campaign must be a string'
+          'Linkrunner: setPreinstallAttribution ignored, partner is required'
         );
         return;
       }
 
       LinkrunnerSDKModule.setPreinstallAttribution(
-        campaign,
-        partner ?? null,
+        partner,
+        campaign ?? null,
         siteId ?? null
       );
 
       if (__DEV__) {
         console.log('Linkrunner: Preinstall attribution set', {
-          campaign,
           partner,
+          campaign,
           siteId,
         });
       }

@@ -359,9 +359,9 @@ class LinkrunnerModule(private val reactContext: ReactApplicationContext) : Reac
 
     // Runs on the bridge thread, not moduleScope, so the value is set before a following init reads it.
     @ReactMethod
-    fun setPreinstallAttribution(campaign: String, partner: String?, siteId: String?) {
+    fun setPreinstallAttribution(partner: String, campaign: String?, siteId: String?) {
         try {
-            linkrunnerSDK.setPreinstallAttribution(campaign, partner, siteId)
+            linkrunnerSDK.setPreinstallAttribution(partner, campaign, siteId)
 
             if (BuildConfig.DEBUG) {
                 Log.d(TAG, "Linkrunner: Preinstall attribution set")
