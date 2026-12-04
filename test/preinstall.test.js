@@ -43,27 +43,29 @@ test.beforeEach(() => {
   platform.OS = 'android';
 });
 
-test('android: passes campaign, partner and site id to native', () => {
-  linkrunner.setPreinstallAttribution('camp_1', 'oem_partner', 'site_9');
-  assert.deepEqual(calls, [['camp_1', 'oem_partner', 'site_9']]);
+test('android: passes partner, campaign and site id to native', () => {
+  linkrunner.setPreinstallAttribution('oem_partner', 'camp_1', 'site_9');
+  assert.deepEqual(calls, [['oem_partner', 'camp_1', 'site_9']]);
 });
 
-test('android: missing partner and site id reach native as null', () => {
-  linkrunner.setPreinstallAttribution('camp_1');
-  assert.deepEqual(calls, [['camp_1', null, null]]);
+test('android: partner only, campaign and site id reach native as null', () => {
+  linkrunner.setPreinstallAttribution('oem_partner');
+  assert.deepEqual(calls, [['oem_partner', null, null]]);
 });
 
 test('android: works before init, no token needed', () => {
-  linkrunner.setPreinstallAttribution('camp_1', undefined, 'site_9');
-  assert.deepEqual(calls, [['camp_1', null, 'site_9']]);
+  linkrunner.setPreinstallAttribution('oem_partner', undefined, 'site_9');
+  assert.deepEqual(calls, [['oem_partner', null, 'site_9']]);
 });
 
-test('android: non-string campaign is not sent to native', () => {
+test('android: missing or blank partner is not sent to native', () => {
   const warn = console.warn;
   console.warn = () => {};
   try {
     linkrunner.setPreinstallAttribution(undefined);
     linkrunner.setPreinstallAttribution(null);
+    linkrunner.setPreinstallAttribution('');
+    linkrunner.setPreinstallAttribution('   ', 'camp_1');
   } finally {
     console.warn = warn;
   }
@@ -73,7 +75,7 @@ test('android: non-string campaign is not sent to native', () => {
 test('ios: no-op, does not call native and does not throw', () => {
   platform.OS = 'ios';
   assert.doesNotThrow(() =>
-    linkrunner.setPreinstallAttribution('camp_1', 'oem_partner', 'site_9')
+    linkrunner.setPreinstallAttribution('oem_partner', 'camp_1', 'site_9')
   );
   assert.equal(calls.length, 0);
 });
@@ -86,7 +88,7 @@ test('native error is caught and not thrown', () => {
   };
   console.error = () => {};
   try {
-    assert.doesNotThrow(() => linkrunner.setPreinstallAttribution('camp_1'));
+    assert.doesNotThrow(() => linkrunner.setPreinstallAttribution('oem_partner'));
   } finally {
     nativeModule.setPreinstallAttribution = original;
     console.error = error;
