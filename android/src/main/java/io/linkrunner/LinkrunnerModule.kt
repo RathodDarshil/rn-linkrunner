@@ -47,7 +47,7 @@ class LinkrunnerModule(private val reactContext: ReactApplicationContext) : Reac
                     null
                 }
 
-            val packageVersion = options?.getString("packageVersion") ?: "4.3.2" // React Native package version
+            val packageVersion = options?.getString("packageVersion") ?: "4.4.0" // React Native package version
 
             if (token.isEmpty()) {
                 promise.reject("INIT_ERROR", "Token is required")
@@ -354,6 +354,20 @@ class LinkrunnerModule(private val reactContext: ReactApplicationContext) : Reac
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to ${if (enabled) "enable" else "disable"} PII hashing", e)
+        }
+    }
+
+    // Runs on the bridge thread, not moduleScope, so the value is set before a following init reads it.
+    @ReactMethod
+    fun setPreinstallAttribution(partner: String, campaign: String?, siteId: String?) {
+        try {
+            linkrunnerSDK.setPreinstallAttribution(partner, campaign, siteId)
+
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "Linkrunner: Preinstall attribution set")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to set preinstall attribution", e)
         }
     }
 

@@ -382,6 +382,50 @@ class Linkrunner {
   }
 
   /**
+   * Attribute this install to a preload partner (the phone maker or carrier that
+   * preinstalled the app), with an optional campaign and site. Call it before `init`.
+   * A missing or blank partner is ignored. Android only: on iOS this does nothing.
+   *
+   * @example
+   * linkrunner.setPreinstallAttribution('partner_id', 'oem_campaign', 'site_id');
+   */
+  setPreinstallAttribution(
+    partner: string,
+    campaign?: string,
+    siteId?: string
+  ): void {
+    try {
+      if (Platform.OS !== 'android') {
+        return;
+      }
+
+      if (typeof partner !== 'string' || partner.trim() === '') {
+        console.warn(
+          'Linkrunner: setPreinstallAttribution ignored, partner is required'
+        );
+        return;
+      }
+
+      LinkrunnerSDKModule.setPreinstallAttribution(
+        partner,
+        campaign ?? null,
+        siteId ?? null
+      );
+
+      if (__DEV__) {
+        console.log('Linkrunner: Preinstall attribution set', {
+          partner,
+          campaign,
+          siteId,
+        });
+      }
+    } catch (error) {
+      console.error('Linkrunner: Failed to set preinstall attribution');
+      console.error('Linkrunner: ', error);
+    }
+  }
+
+  /**
    * Set the Google Ads consent state.
    *
    * Call it before `init` so the first payload carries the correct state, and call it
