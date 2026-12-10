@@ -9,11 +9,5 @@ abstract_target 'LinkrunnerSDK' do
   # Comment the next line if you don't want to use dynamic frameworks
   use_frameworks!
 
-  # Pods for LinkrunnerSDK
-  
-  # Add the linkrunner-ios-sdk dependency
-    pod 'LinkrunnerKit', '5.3.2'
-
-  
-  # Add any other dependencies your SDK needs here
+  # The iOS SDK is vendored in ios/LinkrunnerKit, so no LinkrunnerKit pod is needed.
 end

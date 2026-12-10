@@ -1,0 +1,14 @@
+name: iOS SDK sync
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check-ios-sdk-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vendored iOS SDK matches its linkrunner-ios tag
+        run: bash scripts/check-ios-sdk-sync.sh
