@@ -2,7 +2,7 @@
 
 // first parameter is the name of the native module
 // second parameter is the name of the native class that implements the module
-@interface RCT_EXTERN_REMAP_MODULE(LinkrunnerSDK, LinkrunnerSDK, NSObject)
+@interface RCT_EXTERN_REMAP_MODULE(LinkrunnerSDK, LinkrunnerRNBridge, NSObject)
 
 RCT_EXTERN_METHOD(initializeSDK:(NSDictionary *)dict)
 

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - iOS: the bundled `LinkrunnerKit` is now 5.3.2, which fixes the App Store Connect rejection ITMS-91064 ("NSPrivacyTracking must be true if NSPrivacyTrackingDomains isn't empty") seen on builds with 5.3.1. The SDK's privacy manifest now sets `NSPrivacyTracking` to `false` with no tracking domains. Collected data types are unchanged, and the IDFA is still read only after ATT is authorised. Run `pod install` after upgrading. Android is unchanged (`io.linkrunner:android-sdk:5.3.0`).
+- iOS: the iOS SDK (5.3.2) is now bundled with the package, so `pod install` no longer needs the `LinkrunnerKit` pod from CocoaPods trunk (read-only since 2 December 2026). No app changes needed. If your Podfile adds `pod 'LinkrunnerKit'` by hand, remove that line.
 
 ## [4.3.1] - 2026-11-24
 
