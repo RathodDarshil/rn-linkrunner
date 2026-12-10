@@ -1,14 +1,14 @@
 import Foundation
-import LinkrunnerKit;
 import React
 
-@objc(LinkrunnerSDK)
-class LinkrunnerSDK: NSObject {
+// JS still reaches this as NativeModules.LinkrunnerSDK via RCT_EXTERN_REMAP_MODULE in LinkrunnerSDK.m.
+@objc(LinkrunnerRNBridge)
+class LinkrunnerRNBridge: NSObject {
     
-    private var linkrunnerSDK: LinkrunnerKit.LinkrunnerSDK!
+    private var linkrunnerSDK: LinkrunnerSDK!
     
     override init() {
-        linkrunnerSDK = LinkrunnerKit.LinkrunnerSDK.shared
+        linkrunnerSDK = LinkrunnerSDK.shared
     }
     
     
