@@ -21,6 +21,7 @@ Pod::Spec.new do |s|
   s.frameworks       = 'Foundation', 'UIKit', 'Network'
   s.libraries        = 'sqlite3'
   s.requires_arc     = true
+  s.pod_target_xcconfig = { 'SWIFT_OPTIMIZATION_LEVEL' => '-Osize' }
 
   s.dependency "React"
 end
