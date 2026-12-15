@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Android SDK bumped to `io.linkrunner:android-sdk:5.4.0`. The SDK is much smaller: about 397 KB instead of 1,179 KB in an app with no other libraries, and about 312 KB instead of 372 KB in an app that already ships OkHttp, Gson and AndroidX. Requests, headers and signatures are unchanged. It no longer pulls in `appcompat`, `core-ktx`, `lifecycle-runtime-ktx`, `lifecycle-process`, `work-runtime`, `retrofit`, `converter-gson`, `gson`, `okhttp`, `play-services-ads-identifier` or `kotlinx-coroutines-play-services`. If your app uses any of these without declaring them itself, add them to your `build.gradle`.
-- iOS SDK bumped to `LinkrunnerKit` 5.3.3. The ODM lookup now returns on its 5 second timeout even if Google's callback never arrives, and the raw `odm_info` value is no longer printed in debug builds.
+- iOS SDK bumped to `LinkrunnerKit` 5.3.3. The ODM lookup now returns on its 5 second timeout even if Google's callback never arrives, the raw `odm_info` value is no longer printed in debug builds, and requests queued before a relaunch are no longer sent without signature headers.
 - The bundled iOS SDK is compiled for size (`-Osize`), so it adds about 16% less code.
 - The Android bridge no longer declares the SDK's own libraries (AndroidX, Retrofit, OkHttp logging, Play services). It keeps only `kotlinx-coroutines-android`, which it compiles against.
 - No API changes.
