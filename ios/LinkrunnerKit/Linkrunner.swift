@@ -64,6 +64,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         var attStatus: String?
         var consent: LinkrunnerConsent?
         var privacyMode: Bool = false
+        var buildFacts: BuildFacts? = nil
 
         struct DisplayData: Sendable {
             var width: Double
@@ -106,6 +107,9 @@ public class LinkrunnerSDK: @unchecked Sendable {
             if let attStatus = attStatus { dict["att_status"] = attStatus }
             if let consent = consent, !consent.isEmpty { dict["consent"] = consent.toDictionary() }
             if privacyMode { dict["privacy_mode"] = true }
+            if let buildFacts = buildFacts {
+                for (key, value) in buildFacts.toDictionary() { dict[key] = value }
+            }
 
             return dict
         }
@@ -1203,7 +1207,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
     }
     
     private func getPackageVersion() -> String {
-        return "5.4.0" // Swift package version
+        return "5.5.0" // Swift package version
     }
     
     private func getAppVersion() -> String {
@@ -1288,7 +1292,8 @@ extension LinkrunnerSDK {
             firstOpenTimestamp: (self.appInstallTime ?? self.getAppInstallTime()).timeIntervalSince1970,
             attStatus: self.getATTStatus(),
             consent: self.resolveConsent(),
-            privacyMode: self.privacyMode
+            privacyMode: self.privacyMode,
+            buildFacts: BuildFacts.current
         )
 #else
         return DeviceData(
@@ -1317,7 +1322,8 @@ extension LinkrunnerSDK {
             firstOpenTimestamp: (self.appInstallTime ?? self.getAppInstallTime()).timeIntervalSince1970,
             attStatus: self.getATTStatus(),
             consent: self.resolveConsent(),
-            privacyMode: self.privacyMode
+            privacyMode: self.privacyMode,
+            buildFacts: BuildFacts.current
         )
 #endif
     }
