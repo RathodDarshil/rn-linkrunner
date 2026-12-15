@@ -38,6 +38,8 @@ public class RequestSigningInterceptor: NSObject {
     public func reset() {
         self.generator = nil
     }
+
+    var isConfigured: Bool { generator != nil }
     
     // MARK: - Request Signing Methods
     

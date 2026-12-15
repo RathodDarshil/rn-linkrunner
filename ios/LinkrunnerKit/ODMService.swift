@@ -175,50 +175,65 @@ final class ODMService: @unchecked Sendable {
 
     // MARK: - Private
 
-    private enum FetchOutcome: Sendable {
+    enum FetchOutcome: Sendable, Equatable {
         case value(String)
         case empty
         case failed
         case timedOut
     }
 
-    /// Races the fetch against a sleep. Google's completion handler is not
-    /// cancellable, so when the timeout wins the losing task still resumes its
-    /// continuation later — the group discards that result. Each continuation is
-    /// resumed exactly once either way.
     private func fetchWithTimeout(
         _ manager: ODCConversionManaging,
         timeout: TimeInterval
     ) async -> FetchOutcome {
-        await withTaskGroup(of: FetchOutcome.self) { group in
-            group.addTask { await self.rawFetch(manager) }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return .timedOut
-            }
-            let first = await group.next() ?? .timedOut
-            group.cancelAll()
-            return first
+        await ODMService.fetch(timeout: timeout) { completion in
+            manager.fetchAggregateConversionInfo(
+                forInteraction: ODMService.interactionTypeInstallation,
+                completion: completion
+            )
         }
     }
 
-    private func rawFetch(_ manager: ODCConversionManaging) async -> FetchOutcome {
-        await withCheckedContinuation { continuation in
-            manager.fetchAggregateConversionInfo(
-                forInteraction: ODMService.interactionTypeInstallation
-            ) { info, error in
-                if error != nil {
-                    // Deliberately not logging the error object: it can embed the
-                    // request context. Callers surface `odm_fetch_result` instead.
-                    continuation.resume(returning: .failed)
-                    return
-                }
-                guard let info = info, !info.isEmpty else {
-                    continuation.resume(returning: .empty)
-                    return
-                }
-                continuation.resume(returning: .value(info))
+    /// Returns the first of Google's callback or the timeout; Google's fetch is not cancellable, so a late callback is ignored.
+    static func fetch(
+        timeout: TimeInterval,
+        start: (@escaping (String?, Error?) -> Void) -> Void
+    ) async -> FetchOutcome {
+        let pending = Synchronized<CheckedContinuation<FetchOutcome, Never>?>(wrappedValue: nil)
+        let finish: @Sendable (FetchOutcome) -> Void = { outcome in
+            let continuation = pending.withLock { value -> CheckedContinuation<FetchOutcome, Never>? in
+                defer { value = nil }
+                return value
             }
+            continuation?.resume(returning: outcome)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                pending.wrappedValue = continuation
+                if Task.isCancelled {
+                    finish(.timedOut)
+                    return
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                    finish(.timedOut)
+                }
+                start { info, error in
+                    if error != nil {
+                        // Deliberately not logging the error object: it can embed the
+                        // request context. Callers surface `odm_fetch_result` instead.
+                        finish(.failed)
+                        return
+                    }
+                    guard let info = info, !info.isEmpty else {
+                        finish(.empty)
+                        return
+                    }
+                    finish(.value(info))
+                }
+            }
+        } onCancel: {
+            finish(.timedOut)
         }
     }
 

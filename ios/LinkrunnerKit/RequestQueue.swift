@@ -141,8 +141,6 @@ actor RequestQueueSender {
         self.config = config
     }
 
-    var isRunning: Bool { loopTask != nil }
-
     /// Called whenever the loop stops or waits a long time, so a background task can end.
     func setIdleHandler(_ handler: (@Sendable () -> Void)?) {
         idleHandler = handler

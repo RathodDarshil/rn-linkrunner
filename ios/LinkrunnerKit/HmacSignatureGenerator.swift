@@ -2,9 +2,6 @@ import Foundation
 import CommonCrypto
 
 public class HmacSignatureGenerator {
-    // MARK: - Constants
-    private static let HMAC_ALGORITHM = kCCHmacAlgSHA256
-    
     // MARK: - Properties
     private let secretKey: String
     private let keyId: String
