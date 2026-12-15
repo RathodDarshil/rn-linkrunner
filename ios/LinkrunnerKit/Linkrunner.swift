@@ -350,7 +350,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         if let privacyMode = privacyMode {
             setPrivacyMode(privacyMode)
         }
-        self.token = token
+        applyCredentials(token: token, secretKey: secretKey, keyId: keyId)
         self.disableIdfa = disableIdfa ?? false
         self.debug = debug ?? false
 
@@ -379,18 +379,22 @@ public class LinkrunnerSDK: @unchecked Sendable {
             await resolveODMInfo()
         }
 
-        // Only set secretKey and keyId when they are provided
-        if let secretKey = secretKey, let keyId = keyId, !secretKey.isEmpty, !keyId.isEmpty {
-            self.secretKey = secretKey
-            self.keyId = keyId
-            
-            // Configure request signing only when both secretKey and keyId are provided
-            configureRequestSigning(secretKey: secretKey, keyId: keyId)
-        }
         kickQueue(resetBackoff: true)
         await initApiCall(token: token, source: "GENERAL", debug: debug)
     }
     
+    /// Signing is configured before the token is set, since the token is what lets the queue send.
+    func applyCredentials(token: String, secretKey: String?, keyId: String?) {
+        if let secretKey = secretKey, let keyId = keyId, !secretKey.isEmpty, !keyId.isEmpty {
+            self.secretKey = secretKey
+            self.keyId = keyId
+            configureRequestSigning(secretKey: secretKey, keyId: keyId)
+        }
+        self.token = token
+    }
+
+    var isRequestSigningConfigured: Bool { requestInterceptor.isConfigured }
+
     /// Whether privacy mode is on, as set by the last `initialize` that passed it.
     public func isPrivacyModeEnabled() -> Bool {
         privacyMode
