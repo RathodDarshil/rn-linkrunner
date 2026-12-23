@@ -35,6 +35,9 @@ enum QueuedRequestKind: String, CaseIterable, Sendable {
         default: return nil
         }
     }
+
+    /// Whether the server dates this request, so it needs to know when it happened.
+    var hasTime: Bool { self == .event || self == .capturePayment }
 }
 
 /// A call made before `initialize`, complete except for its device data.
@@ -141,14 +144,27 @@ enum QueueSendOutcome: Equatable {
     case drop
 }
 
+/// What the server answered.
+struct QueueAnswer {
+    let status: Int
+    var json: SendableDictionary?
+    /// How long the server asked to wait, when it did.
+    var retryAfterMs: Int64?
+}
+
 /// The single sender that drains `EventQueueStore` while the process is alive.
 actor RequestQueueSender {
-    typealias Transport = @Sendable (_ endpoint: String, _ body: SendableDictionary) async throws -> (Int, SendableDictionary?)
+    typealias Transport = @Sendable (_ endpoint: String, _ body: SendableDictionary) async throws -> QueueAnswer
 
     struct Config: Sendable {
         var minIntervalMs: Int64 = 100
-        var backoffBaseMs: Int64 = 1_000
+        var backoffMinMs: Int64 = 1_000
+        var backoffBaseMs: Int64 = 30_000
+        /// Attribution and deferred deep links of a new install wait for its first init.
+        var firstInitBackoffBaseMs: Int64 = 2_000
         var backoffMaxMs: Int64 = 300_000
+        /// iOS gives a background task about 30 seconds, so shorter waits are waited out when the user leaves the app.
+        var backgroundWaitMs: Int64 = 20_000
         var initWaitMs: Int64 = 30_000
         /// A 401 or 403 can be a short key or firewall problem, so it gets a few tries.
         var maxAuthAttempts = 5
@@ -167,6 +183,7 @@ actor RequestQueueSender {
     private let clock: @Sendable () -> Int64
     /// A new install whose first init is not saved yet, for example while the tracking prompt is open.
     private let firstInitPending: @Sendable () -> Bool
+    private let serverPause: ServerPause
     private let config: Config
 
     private var loopTask: Task<Void, Never>?
@@ -188,6 +205,7 @@ actor RequestQueueSender {
         onSent: @escaping @Sendable (QueuedRequestKind, SendableDictionary) -> Void = { _, _ in },
         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         firstInitPending: @escaping @Sendable () -> Bool = { false },
+        serverPause: ServerPause = ServerPause(),
         config: Config = Config()
     ) {
         self.store = store
@@ -200,6 +218,7 @@ actor RequestQueueSender {
         self.onSent = onSent
         self.clock = clock
         self.firstInitPending = firstInitPending
+        self.serverPause = serverPause
         self.config = config
     }
 
@@ -210,7 +229,7 @@ actor RequestQueueSender {
         idleHandler = handler
     }
 
-    /// Starts the loop, or wakes it from a wait. `resetBackoff` makes every row due now.
+    /// Starts the loop, or wakes it from a wait. `resetBackoff` makes every row due now, unless the server asked to wait.
     func kick(resetBackoff: Bool = false) {
         if resetBackoff {
             store.resetBackoff(now: clock())
@@ -249,10 +268,11 @@ actor RequestQueueSender {
                 store.delete(id: row.id)
                 continue
             }
-            let wait = row.nextAttemptAt - now
+            let retryWait = row.nextAttemptAt - now
             // No retry waits longer than this, so a later time means the device clock moved back and the row is due.
-            if wait > 0 && wait <= 2 * config.backoffMaxMs {
-                if wait > 5_000 { idleHandler?() }
+            let wait = max(retryWait <= 2 * config.backoffMaxMs ? retryWait : 0, (serverPause.until(now: now) ?? now) - now)
+            if wait > 0 {
+                if wait > config.backgroundWaitMs { idleHandler?() }
                 await sleep(ms: wait)
                 continue
             }
@@ -307,16 +327,24 @@ actor RequestQueueSender {
         // The app moved to another project after this row was picked; it waits until this project is used again.
         if let project = row.project, project != CurrentProject.id(token: token) { return }
         body["token"] = token
+        if kind.hasTime {
+            // An older SDK version did not save the time with the call.
+            if body["event_timestamp"] == nil { body["event_timestamp"] = WireTime.string(row.createdAt) }
+            // Both times are from the phone's clock, so the server can correct a wrong clock.
+            body["sent_at"] = WireTime.string(clock())
+        }
         body = enrich(body, kind.endpoint)
 
         let outcome: QueueSendOutcome
         var response: SendableDictionary?
         var status = 0
+        var retryAfterMs: Int64?
         var authFailures = row.authFailures
         do {
             let result = try await transport(kind.endpoint, body)
-            status = result.0
-            response = result.1
+            status = result.status
+            response = result.json
+            retryAfterMs = result.retryAfterMs
             if status == 401 || status == 403 { authFailures += 1 }
             outcome = Self.classify(status: status, canRetryAuth: authFailures < config.maxAuthAttempts)
         } catch {
@@ -336,8 +364,11 @@ actor RequestQueueSender {
             if kind == .initialize { gate.release() }
         case .retry:
             let attempts = row.attempts + 1
-            store.scheduleRetry(id: row.id, attempts: attempts, nextAttemptAt: clock() + backoffMs(attempts: attempts),
-                                authFailures: authFailures)
+            let now = clock()
+            let waitMs = backoffMs(attempts: attempts, firstInit: kind == .initialize && !gate.isSent(installId: installId))
+            // The wait is added on top, or every phone would come back in the same second.
+            if let asked = retryAfterMs { serverPause.start(now: now, waitMs: asked + waitMs) }
+            store.scheduleRetry(id: row.id, attempts: attempts, nextAttemptAt: now + waitMs, authFailures: authFailures)
         }
 
         #if DEBUG
@@ -364,11 +395,16 @@ actor RequestQueueSender {
         return .drop
     }
 
-    private func backoffMs(attempts: Int) -> Int64 {
+    private func backoffMs(attempts: Int, firstInit: Bool) -> Int64 {
+        Self.backoffMs(attempts: attempts, firstInit: firstInit, config: config)
+    }
+
+    /// Anywhere up to a limit that doubles each time, so phones that failed together do not come back together.
+    static func backoffMs(attempts: Int, firstInit: Bool, config: Config = Config()) -> Int64 {
         let exponent = min(max(attempts - 1, 0), 20)
-        let base = min(config.backoffBaseMs << Int64(exponent), config.backoffMaxMs)
-        let jitter = Int64.random(in: 0...max(base / 5, 1))
-        return min(base + jitter, config.backoffMaxMs)
+        let base = firstInit ? min(config.firstInitBackoffBaseMs, config.backoffBaseMs) : config.backoffBaseMs
+        let limit = min(base << Int64(exponent), config.backoffMaxMs)
+        return Int64.random(in: min(config.backoffMinMs, limit)...limit)
     }
 
     private func sleep(ms: Int64) async {

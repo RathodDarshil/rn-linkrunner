@@ -171,7 +171,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
     private let requestStore: EventQueueStore
     let initGate = InitGate()
     private let heldRequests = HeldRequests()
-    private let pushTokens: PushTokenQueue
+    private let repeatedCalls: RepeatedCallQueue
     private let openGate = AppOpenGate(readOnScreen: { await LinkrunnerSDK.isActive() })
     private var attributionAnswers: AttributionAnswers!
     private var requestSender: RequestQueueSender!
@@ -179,6 +179,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
 
     /// Direct reads wait this long for init so the backend knows the install.
     private static let DIRECT_CALL_INIT_WAIT_MS = 5_000
+    private static let LONGEST_DIRECT_RETRY_WAIT_MS: Int64 = 16_000
     /// `initialize` waits up to this long for init, matching the old retry window.
     private static let INITIALIZE_WAIT_MS = 30_000
 
@@ -245,8 +246,11 @@ public class LinkrunnerSDK: @unchecked Sendable {
         self.currentProject = currentProject
         let requestStore = EventQueueStore(fileURL: { EventQueueStore.defaultFileURL() }, project: { currentProject.id })
         self.requestStore = requestStore
-        let pushTokens = PushTokenQueue(store: requestStore)
-        self.pushTokens = pushTokens
+        let repeatedCalls = RepeatedCallQueue(
+            store: requestStore,
+            installedAt: { Int64(LinkrunnerSDK.getAppInstallTime().timeIntervalSince1970 * 1000) }
+        )
+        self.repeatedCalls = repeatedCalls
         self.consent = LinkrunnerSDK.loadPersistedConsent()
         self.privacyMode = UserDefaults.standard.bool(forKey: LinkrunnerSDK.PRIVACY_MODE_KEY)
         self.requestSender = RequestQueueSender(
@@ -263,7 +267,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
                 guard let source = kind.skanSource else { return }
                 await self?.processSKANResponse(response, source: source)
             },
-            onSent: { kind, body in if kind == .pushToken { pushTokens.onSent(body) } },
+            onSent: { kind, body in repeatedCalls.onAccepted(kind, body: body) },
             firstInitPending: { UserDefaults.standard.bool(forKey: LinkrunnerSDK.FIRST_INIT_PENDING_KEY) }
         )
         let openGate = self.openGate
@@ -379,7 +383,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         // Set app install time on first initialization
         let firstInstallTime = $appInstallTime.withLock { current -> Date? in
             guard current == nil else { return nil }
-            let installTime = getAppInstallTime()
+            let installTime = Self.getAppInstallTime()
             current = installTime
             return installTime
         }
@@ -401,7 +405,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
             await resolveODMInfo()
         }
 
-        kickQueue(resetBackoff: true)
+        // A push or background task that starts the app must not cut a retry wait short.
+        kickQueue(resetBackoff: await openGate.isOnScreen())
 
         let installInstanceId = await getLinkRunnerInstallInstanceId()
         let outcome = await openGate.submit(
@@ -628,6 +633,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         eventData: SendableDictionary? = nil,
         eventId: String? = nil
     ) async {
+        let happenedAt = Self.nowMs()
         if eventName.isEmpty {
             #if DEBUG
             print("Linkrunner: trackEvent failed - Event name is required")
@@ -653,7 +659,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
             "event_data": sentEventData as Any,
             "install_instance_id": await getLinkRunnerInstallInstanceId(),
             "time_since_app_install": getTimeSinceAppInstall(),
-            "platform": "IOS"
+            "platform": "IOS",
+            "event_timestamp": WireTime.string(happenedAt)
         ]
         
         // The backend counts one event per id, so a resend after a lost response is not a second event.
@@ -699,6 +706,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         status: PaymentStatus = .completed,
         eventData: SendableDictionary? = nil
     ) async {
+        let happenedAt = Self.nowMs()
         guard !paymentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             #if DEBUG
             print("Linkrunner: capturePayment failed - paymentId is required")
@@ -716,6 +724,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
             "install_instance_id": await getLinkRunnerInstallInstanceId(),
             "time_since_app_install": getTimeSinceAppInstall(),
             "payment_id": paymentId,
+            "event_timestamp": WireTime.string(happenedAt)
         ]
 
         requestData["type"] = type.rawValue
@@ -793,7 +802,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         do {
             let data = try await attributionAnswers.get(
                 key: key,
-                installedAt: Int64(getAppInstallTime().timeIntervalSince1970 * 1000)
+                installedAt: Int64(Self.getAppInstallTime().timeIntervalSince1970 * 1000)
             ) { [weak self] in
                 guard let self = self else { throw LinkrunnerError.invalidResponse }
                 return try await self.fetchAttributionData(token: token, installInstanceId: installInstanceId)
@@ -881,6 +890,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
             )
             // A deep link can change the attribution.
             attributionAnswers.clear()
+            repeatedCalls.onDeeplink()
             
             #if DEBUG
             print("Linkrunner: handleDeeplink successful")
@@ -1134,7 +1144,10 @@ public class LinkrunnerSDK: @unchecked Sendable {
                     #if DEBUG
                     print("Linkrunner: HTTP \(statusCode) on attempt \(attempt), retrying...")
                     #endif
-                    return try await retryAfterDelay(endpoint: endpoint, body: body, attempt: attempt + 1)
+                    let askedMs = RetryAfter.ms(from: httpResponse) ?? 0
+                    // The app is waiting for this answer, so a long wait ends the call instead.
+                    guard askedMs <= LinkrunnerSDK.LONGEST_DIRECT_RETRY_WAIT_MS else { throw LinkrunnerError.httpError(statusCode) }
+                    return try await retryAfterDelay(endpoint: endpoint, body: body, attempt: attempt + 1, askedMs: askedMs)
                 } else {
                     #if DEBUG
                     print("Linkrunner: HTTP \(statusCode) on final attempt \(attempt), failing")
@@ -1176,12 +1189,13 @@ public class LinkrunnerSDK: @unchecked Sendable {
     }
     
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
-    private func retryAfterDelay(endpoint: String, body: SendableDictionary, attempt: Int) async throws -> SendableDictionary {
+    private func retryAfterDelay(endpoint: String, body: SendableDictionary, attempt: Int, askedMs: Int64 = 0) async throws -> SendableDictionary {
         // Calculate exponential backoff delay: 2s, 4s, 8s for attempts 1, 2, 3
         // Initial trigger is 0th attempt, then 4 retry attempts
-        // Formula: baseDelay * (2 ^ (attempt - 1))
+        // Formula: baseDelay * (2 ^ (attempt - 1)), and anywhere in its second half so phones do not retry together
         let baseDelay: TimeInterval = 2.0
-        let delay = baseDelay * pow(2.0, Double(attempt - 1))
+        let longest = baseDelay * pow(2.0, Double(attempt - 1))
+        let delay = askedMs > 0 ? Double(askedMs) / 1000 + Double.random(in: 0...baseDelay) : Double.random(in: longest / 2...longest)
         
         #if DEBUG
         print("Linkrunner: Waiting \(delay) seconds before retry attempt \(attempt)")
@@ -1299,7 +1313,7 @@ extension LinkrunnerSDK {
             installInstanceId: await getLinkRunnerInstallInstanceId(),
             adservicesAttributionToken: await getAttributionToken(),
             odmInfo: self.privacyMode ? nil : self.odmInfo,
-            firstOpenTimestamp: (self.appInstallTime ?? self.getAppInstallTime()).timeIntervalSince1970,
+            firstOpenTimestamp: (self.appInstallTime ?? Self.getAppInstallTime()).timeIntervalSince1970,
             attStatus: self.getATTStatus(),
             consent: self.resolveConsent(),
             privacyMode: self.privacyMode
@@ -1328,7 +1342,7 @@ extension LinkrunnerSDK {
             installInstanceId: await getLinkRunnerInstallInstanceId(),
             adservicesAttributionToken: await getAttributionToken(),
             odmInfo: self.privacyMode ? nil : self.odmInfo,
-            firstOpenTimestamp: (self.appInstallTime ?? self.getAppInstallTime()).timeIntervalSince1970,
+            firstOpenTimestamp: (self.appInstallTime ?? Self.getAppInstallTime()).timeIntervalSince1970,
             attStatus: self.getATTStatus(),
             consent: self.resolveConsent(),
             privacyMode: self.privacyMode
@@ -1496,7 +1510,7 @@ extension LinkrunnerSDK {
     
     private static let APP_INSTALL_TIME_KEY = "linkrunner_app_install_time"
     
-    private func getAppInstallTime() -> Date {
+    private static func getAppInstallTime() -> Date {
         // Check if we already have the install time stored
         if let storedTimestamp = UserDefaults.standard.object(forKey: LinkrunnerSDK.APP_INSTALL_TIME_KEY) as? Date {
             return storedTimestamp
@@ -1631,8 +1645,8 @@ extension LinkrunnerSDK {
             return false
         }
         let insert = { _ = self.requestStore.insert(kind: kind.rawValue, payload: payload, priority: priority, now: Self.nowMs()) }
-        if kind == .pushToken {
-            pushTokens.queueIfNeeded(body, projectToken: token, insert: insert)
+        if let call = RepeatedCall(kind: kind) {
+            repeatedCalls.queueIfNeeded(call, body: body, projectToken: token, insert: insert)
         } else {
             insert()
         }
@@ -1667,7 +1681,7 @@ extension LinkrunnerSDK {
 
     /// One attempt with no retry; the queue owns retries.
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
-    func sendOnce(endpoint: String, body: SendableDictionary) async throws -> (Int, SendableDictionary?) {
+    func sendOnce(endpoint: String, body: SendableDictionary) async throws -> QueueAnswer {
         guard let url = URL(string: baseUrl + endpoint) else {
             throw URLError(.badURL)
         }
@@ -1678,7 +1692,7 @@ extension LinkrunnerSDK {
             throw URLError(.badServerResponse)
         }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? SendableDictionary
-        return (http.statusCode, json)
+        return QueueAnswer(status: http.statusCode, json: json, retryAfterMs: RetryAfter.ms(from: http))
     }
 
     func waitForInitSent(timeoutMs: Int) async {

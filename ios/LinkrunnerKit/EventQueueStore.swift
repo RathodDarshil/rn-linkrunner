@@ -36,7 +36,7 @@ final class EventQueueStore: @unchecked Sendable {
     static let maxMemoryRows = 500
     static let maxMemoryBytes = 1024 * 1024
     static let maxPayloadBytes = 256 * 1024
-    static let ttlMs: Int64 = 30 * 24 * 60 * 60 * 1000
+    static let ttlMs: Int64 = 7 * 24 * 60 * 60 * 1000
 
     /// Pause between tries to open a database that is locked or unwritable.
     static let reopenIntervalMs: Int64 = 30_000
@@ -218,27 +218,27 @@ final class EventQueueStore: @unchecked Sendable {
     /// Oldest row overall, or the oldest row of `kind` when given. Memory rows come after disk rows.
     func first(kind: String? = nil) -> QueuedRequest? {
         lock.lock(); defer { lock.unlock() }
-        let saved = try? row(kind: kind, newest: false)
+        let saved = try? row(kinds: kind.map { [$0] }, newest: false)
         return saved ?? memory.first { isReadable($0) && (kind == nil || $0.kind == kind) }
     }
 
-    /// The row of `kind` that was saved last. Throws when the database cannot be read.
-    func newest(kind: String) throws -> QueuedRequest? {
+    /// The row of these kinds that was saved last. Throws when the database cannot be read.
+    func newest(kinds: [String]) throws -> QueuedRequest? {
         lock.lock(); defer { lock.unlock() }
         // Read first, since opening the database moves memory rows into it.
-        let saved = Result { try row(kind: kind, newest: true) }
-        return try memory.last { isReadable($0) && $0.kind == kind } ?? saved.get()
+        let saved = Result { try row(kinds: kinds, newest: true) }
+        return try memory.last { isReadable($0) && kinds.contains($0.kind) } ?? saved.get()
     }
 
-    private func row(kind: String?, newest: Bool) throws -> QueuedRequest? {
+    private func row(kinds: [String]?, newest: Bool) throws -> QueuedRequest? {
         guard let db = openIfNeeded() else { throw QueueUnavailable() }
         var sql = "SELECT id, kind, payload, created_at, attempts, next_attempt_at, priority, auth_failures, project FROM queue WHERE \(readable)"
-        if kind != nil { sql += " AND kind = ?" }
+        if let kinds = kinds { sql += " AND kind IN (\(kinds.map { _ in "?" }.joined(separator: ",")))" }
         sql += " ORDER BY id \(newest ? "DESC" : "ASC") LIMIT \(pendingDeletes.count + 1)"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw QueueUnavailable() }
-        if let kind = kind { bindText(stmt, 1, kind) }
+        for (i, kind) in (kinds ?? []).enumerated() { bindText(stmt, Int32(i + 1), kind) }
         var status = sqlite3_step(stmt)
         while status == SQLITE_ROW {
             if !pendingDeletes.contains(sqlite3_column_int64(stmt, 0)) {
