@@ -170,6 +170,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
     private let requestStore = EventQueueStore(fileURL: { EventQueueStore.defaultFileURL() })
     let initGate = InitGate()
     private let heldRequests = HeldRequests()
+    private let pushTokens: PushTokenQueue
     private let openGate = AppOpenGate(readOnScreen: { await LinkrunnerSDK.isActive() })
     private var attributionAnswers: AttributionAnswers!
     private var requestSender: RequestQueueSender!
@@ -239,6 +240,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
 #endif
     
     private init() {
+        let pushTokens = PushTokenQueue(store: requestStore)
+        self.pushTokens = pushTokens
         self.consent = LinkrunnerSDK.loadPersistedConsent()
         self.privacyMode = UserDefaults.standard.bool(forKey: LinkrunnerSDK.PRIVACY_MODE_KEY)
         self.requestSender = RequestQueueSender(
@@ -255,6 +258,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
                 guard let source = kind.skanSource else { return }
                 await self?.processSKANResponse(response, source: source)
             },
+            onSent: { kind, body in if kind == .pushToken { pushTokens.onSent(body) } },
             firstInitPending: { UserDefaults.standard.bool(forKey: LinkrunnerSDK.FIRST_INIT_PENDING_KEY) }
         )
         let openGate = self.openGate
@@ -1618,7 +1622,12 @@ extension LinkrunnerSDK {
             #endif
             return false
         }
-        requestStore.insert(kind: kind.rawValue, payload: payload, priority: priority, now: Self.nowMs())
+        let insert = { _ = self.requestStore.insert(kind: kind.rawValue, payload: payload, priority: priority, now: Self.nowMs()) }
+        if kind == .pushToken {
+            pushTokens.queueIfNeeded(body, projectToken: token, insert: insert)
+        } else {
+            insert()
+        }
         kickQueue()
         return true
     }

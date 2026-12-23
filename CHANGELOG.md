@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Android: requests share one connection while it is open, instead of making a new one each time.
   - Requests that cannot be sent are kept for 30 days instead of 7. On Android, plain events are also sent by the background job, so they no longer wait for the next app open.
   - Every event gets an `event_id` when you don't pass one, so an event that is sent twice is counted once.
+  - `setPushToken` skips a push token the server already has, or that is already waiting to be sent. It is sent again when the push token, project token or install id changes, and once 7 days have passed since it was last sent.
   - `getAttributionData` returns the answer saved on the device when the app is in the background, and once an answer was received 24 hours or more after install. With nothing saved it asks the server, as before.
 
 ### Fixed

@@ -159,6 +159,8 @@ actor RequestQueueSender {
     private let installIdProvider: @Sendable () async -> String
     private let enrich: @Sendable (_ body: SendableDictionary, _ endpoint: String) -> SendableDictionary
     private let onResponse: @Sendable (_ kind: QueuedRequestKind, _ response: SendableDictionary) async -> Void
+    /// Runs before the sent row is deleted.
+    private let onSent: @Sendable (_ kind: QueuedRequestKind, _ body: SendableDictionary) -> Void
     private let clock: @Sendable () -> Int64
     /// A new install whose first init is not saved yet, for example while the tracking prompt is open.
     private let firstInitPending: @Sendable () -> Bool
@@ -182,6 +184,7 @@ actor RequestQueueSender {
         installIdProvider: @escaping @Sendable () async -> String,
         enrich: @escaping @Sendable (SendableDictionary, String) -> SendableDictionary = { body, _ in body },
         onResponse: @escaping @Sendable (QueuedRequestKind, SendableDictionary) async -> Void = { _, _ in },
+        onSent: @escaping @Sendable (QueuedRequestKind, SendableDictionary) -> Void = { _, _ in },
         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         firstInitPending: @escaping @Sendable () -> Bool = { false },
         config: Config = Config()
@@ -193,6 +196,7 @@ actor RequestQueueSender {
         self.installIdProvider = installIdProvider
         self.enrich = enrich
         self.onResponse = onResponse
+        self.onSent = onSent
         self.clock = clock
         self.firstInitPending = firstInitPending
         self.config = config
@@ -314,6 +318,7 @@ actor RequestQueueSender {
         if outcome != .retry { authFailures[row.id] = nil }
         switch outcome {
         case .sent:
+            onSent(kind, body)
             store.delete(id: row.id)
             if kind == .initialize {
                 gate.markSent(installId: (body["install_instance_id"] as? String) ?? installId)

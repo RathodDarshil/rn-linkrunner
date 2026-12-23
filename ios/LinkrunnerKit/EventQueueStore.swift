@@ -191,10 +191,21 @@ final class EventQueueStore: @unchecked Sendable {
     /// Oldest row overall, or the oldest row of `kind` when given. Memory rows come after disk rows.
     func first(kind: String? = nil) -> QueuedRequest? {
         lock.lock(); defer { lock.unlock() }
+        return row(kind: kind, newest: false) ?? memory.first { kind == nil || $0.kind == kind }
+    }
+
+    /// The row of `kind` that was saved last.
+    func newest(kind: String) -> QueuedRequest? {
+        lock.lock(); defer { lock.unlock() }
+        let saved = row(kind: kind, newest: true)
+        return memory.last { $0.kind == kind } ?? saved
+    }
+
+    private func row(kind: String?, newest: Bool) -> QueuedRequest? {
         if let db = openIfNeeded() {
             var sql = "SELECT id, kind, payload, created_at, attempts, next_attempt_at, priority FROM queue"
             if kind != nil { sql += " WHERE kind = ?" }
-            sql += " ORDER BY id ASC LIMIT \(pendingDeletes.count + 1)"
+            sql += " ORDER BY id \(newest ? "DESC" : "ASC") LIMIT \(pendingDeletes.count + 1)"
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -213,7 +224,7 @@ final class EventQueueStore: @unchecked Sendable {
                 }
             }
         }
-        return memory.first { kind == nil || $0.kind == kind }
+        return nil
     }
 
     func count() -> Int {
