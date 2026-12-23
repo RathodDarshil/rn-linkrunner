@@ -304,6 +304,8 @@ actor RequestQueueSender {
             store.delete(id: row.id)
             return
         }
+        // The app moved to another project after this row was picked; it waits until this project is used again.
+        if let project = row.project, project != CurrentProject.id(token: token) { return }
         body["token"] = token
         body = enrich(body, kind.endpoint)
 

@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `trackEvent`, `signup`, `setUserData`, `setCustomerUserId`, `setAdditionalData`, `setPushToken`, `capturePayment` and `removePayment` called before `init` are kept in memory and sent after it. Before, they were logged as an error and dropped.
+- iOS: `signup`, `setUserData`, `trackEvent`, `capturePayment` and `removePayment` now finish once the request is saved, as on Android, so awaiting them keeps their order. Before, they returned at once. A missing user id, amount or payment id is now reported as an error instead of only being logged. `init` still returns at once on iOS.
+- Requests saved for one project are never sent to another. After `init` with a different token they wait on the device until that project is used again, for up to 30 days.
 
 Run `pod install` and a native rebuild after upgrading.
 

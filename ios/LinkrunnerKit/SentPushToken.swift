@@ -40,8 +40,6 @@ final class PushTokenQueue: @unchecked Sendable {
     private let store: EventQueueStore
     private let sent: SentPushToken
     private let lock = NSLock()
-    /// What the last queued token was for; guarded by lock.
-    private var lastQueuedKey: String?
 
     init(store: EventQueueStore, sent: SentPushToken = SentPushToken()) {
         self.store = store
@@ -52,9 +50,7 @@ final class PushTokenQueue: @unchecked Sendable {
     func queueIfNeeded(_ body: SendableDictionary, projectToken: String?, insert: () -> Void) {
         lock.lock(); defer { lock.unlock() }
         let key = Self.key(body, projectToken: projectToken)
-        guard needsSending(body, key: key) else { return }
-        insert()
-        lastQueuedKey = key
+        if needsSending(body, key: key) { insert() }
     }
 
     /// Call before the row is deleted, so the token is always known from the queue or from here.
@@ -69,8 +65,6 @@ final class PushTokenQueue: @unchecked Sendable {
         let newest: QueuedRequest?
         do { newest = try store.newest(kind: QueuedRequestKind.pushToken.rawValue) } catch { return true }
         if let row = newest {
-            // A row being sent right now can still be for the previous project.
-            if let queued = lastQueuedKey, queued != key { return true }
             let waiting = (try? JSONSerialization.jsonObject(with: Data(row.payload.utf8))) as? SendableDictionary
             return !["push_token", "install_instance_id"].allSatisfy { field in
                 guard let value = body[field] as? String else { return false }

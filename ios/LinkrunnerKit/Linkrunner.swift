@@ -167,7 +167,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
     }()
 
     /// Requests that do not return data to the caller go through a durable queue.
-    private let requestStore = EventQueueStore(fileURL: { EventQueueStore.defaultFileURL() })
+    private let currentProject: CurrentProject
+    private let requestStore: EventQueueStore
     let initGate = InitGate()
     private let heldRequests = HeldRequests()
     private let pushTokens: PushTokenQueue
@@ -240,6 +241,10 @@ public class LinkrunnerSDK: @unchecked Sendable {
 #endif
     
     private init() {
+        let currentProject = CurrentProject()
+        self.currentProject = currentProject
+        let requestStore = EventQueueStore(fileURL: { EventQueueStore.defaultFileURL() }, project: { currentProject.id })
+        self.requestStore = requestStore
         let pushTokens = PushTokenQueue(store: requestStore)
         self.pushTokens = pushTokens
         self.consent = LinkrunnerSDK.loadPersistedConsent()
@@ -422,6 +427,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
             self.keyId = keyId
             configureRequestSigning(secretKey: secretKey, keyId: keyId)
         }
+        currentProject.use(token: token)
         self.token = token
     }
 
