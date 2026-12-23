@@ -37,6 +37,55 @@ enum QueuedRequestKind: String, CaseIterable, Sendable {
     }
 }
 
+/// A call made before `initialize`, complete except for its device data.
+struct HeldRequest {
+    let kind: QueuedRequestKind
+    let body: SendableDictionary
+    let priority: Int
+}
+
+/// Calls made before `initialize`, in order. Memory only, so no request is saved for an app that never initializes.
+final class HeldRequests: @unchecked Sendable {
+    private let maxRequests: Int
+    private let lock = NSLock()
+    private var requests: [HeldRequest] = []
+    private var released = false
+    private var saving: Task<Void, Never>?
+
+    init(maxRequests: Int = 500) {
+        self.maxRequests = maxRequests
+    }
+
+    /// False once `initialize` has set the token: the caller then queues the request itself.
+    func hold(_ request: HeldRequest) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !released else { return false }
+        if requests.count >= maxRequests {
+            requests.remove(at: requests.firstIndex { $0.priority == EventQueueStore.priorityLow } ?? 0)
+        }
+        requests.append(request)
+        return true
+    }
+
+    /// Hands the held calls over once. A newer call waits for `saving`, so it never overtakes them.
+    func release(_ save: ([HeldRequest]) -> Task<Void, Never>) {
+        lock.lock(); defer { lock.unlock() }
+        released = true
+        guard !requests.isEmpty else { return }
+        saving = save(requests)
+        requests = []
+    }
+
+    func waitUntilSaved() async {
+        await currentSave()?.value
+    }
+
+    private func currentSave() -> Task<Void, Never>? {
+        lock.lock(); defer { lock.unlock() }
+        return saving
+    }
+}
+
 /// Holds non-init requests until the backend has answered init for this install.
 final class InitGate: @unchecked Sendable {
     static let storageKey = "linkrunner_init_sent_install_id"
@@ -98,6 +147,8 @@ actor RequestQueueSender {
         var backoffBaseMs: Int64 = 1_000
         var backoffMaxMs: Int64 = 300_000
         var initWaitMs: Int64 = 30_000
+        /// A 401 or 403 can be a short key or firewall problem, so it gets a few tries.
+        var maxAuthAttempts = 5
         var gatePollMs: Int64 = 200
     }
 
@@ -109,6 +160,8 @@ actor RequestQueueSender {
     private let enrich: @Sendable (_ body: SendableDictionary, _ endpoint: String) -> SendableDictionary
     private let onResponse: @Sendable (_ kind: QueuedRequestKind, _ response: SendableDictionary) async -> Void
     private let clock: @Sendable () -> Int64
+    /// A new install whose first init is not saved yet, for example while the tracking prompt is open.
+    private let firstInitPending: @Sendable () -> Bool
     private let config: Config
 
     private var loopTask: Task<Void, Never>?
@@ -117,6 +170,8 @@ actor RequestQueueSender {
     private var resetPending = false
     private var lastSendAt: Int64 = 0
     private var gateWaitStartedAt: Int64?
+    /// 401 and 403 answers per row; offline and server failures must not use up these tries.
+    private var authFailures: [Int64: Int] = [:]
     private var idleHandler: (@Sendable () -> Void)?
 
     init(
@@ -128,6 +183,7 @@ actor RequestQueueSender {
         enrich: @escaping @Sendable (SendableDictionary, String) -> SendableDictionary = { body, _ in body },
         onResponse: @escaping @Sendable (QueuedRequestKind, SendableDictionary) async -> Void = { _, _ in },
         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        firstInitPending: @escaping @Sendable () -> Bool = { false },
         config: Config = Config()
     ) {
         self.store = store
@@ -138,6 +194,7 @@ actor RequestQueueSender {
         self.enrich = enrich
         self.onResponse = onResponse
         self.clock = clock
+        self.firstInitPending = firstInitPending
         self.config = config
     }
 
@@ -183,14 +240,16 @@ actor RequestQueueSender {
                 continue
             }
             let now = clock()
-            if row.nextAttemptAt > now {
-                let wait = row.nextAttemptAt - now
+            let wait = row.nextAttemptAt - now
+            // No retry waits longer than this, so a later time means the device clock moved back and the row is due.
+            if wait > 0 && wait <= 2 * config.backoffMaxMs {
                 if wait > 5_000 { idleHandler?() }
                 await sleep(ms: wait)
                 continue
             }
             let sinceLast = now - lastSendAt
-            if sinceLast < config.minIntervalMs {
+            // Negative after the device clock moved back.
+            if sinceLast >= 0 && sinceLast < config.minIntervalMs {
                 // Pacing is short and ignores kicks, so a burst of calls cannot skip it.
                 try? await Task.sleep(nanoseconds: UInt64(config.minIntervalMs - sinceLast) * 1_000_000)
                 continue
@@ -212,6 +271,10 @@ actor RequestQueueSender {
         }
         if gate.isOpen(installId: installId) {
             return store.first()
+        }
+        if firstInitPending() {
+            gateWaitStartedAt = nil
+            return nil
         }
         let now = clock()
         let started = gateWaitStartedAt ?? now
@@ -242,11 +305,13 @@ actor RequestQueueSender {
             let result = try await transport(kind.endpoint, body)
             status = result.0
             response = result.1
-            outcome = Self.classify(status: status)
+            if status == 401 || status == 403 { authFailures[row.id, default: 0] += 1 }
+            outcome = Self.classify(status: status, canRetryAuth: authFailures[row.id, default: 0] < config.maxAuthAttempts)
         } catch {
             outcome = Self.classify(error: error)
         }
 
+        if outcome != .retry { authFailures[row.id] = nil }
         switch outcome {
         case .sent:
             store.delete(id: row.id)
@@ -267,9 +332,10 @@ actor RequestQueueSender {
         #endif
     }
 
-    static func classify(status: Int) -> QueueSendOutcome {
+    static func classify(status: Int, canRetryAuth: Bool) -> QueueSendOutcome {
         switch status {
         case 200..<300: return .sent
+        case 401, 403: return canRetryAuth ? .retry : .drop
         case 408, 429, 500..<600: return .retry
         default: return .drop
         }

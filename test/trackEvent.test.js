@@ -32,6 +32,19 @@ const nativeModule = {
     return { status: 'success' };
   },
 };
+for (const name of [
+  'signup',
+  'setUserData',
+  'setAdditionalData',
+  'setPushToken',
+  'setCustomerUserId',
+  'getAttributionData',
+  'handleDeeplink',
+]) {
+  nativeModule[name] = async () => {
+    calls.push([name]);
+  };
+}
 
 const originalLoad = Module._load;
 Module._load = function (request, ...rest) {
@@ -49,7 +62,30 @@ const sdk = require('../src/index.ts');
 const linkrunner = sdk.default;
 const { PaymentStatus } = sdk;
 
-test.before(async () => {
+test('before init, calls that queue reach native and calls that return data do not', async () => {
+  await linkrunner.trackEvent('early');
+  await linkrunner.signup({ user_data: { id: 'u1' } });
+  await linkrunner.setUserData({ id: 'u1' });
+  await linkrunner.setAdditionalData({ clevertapId: 'c1' });
+  await linkrunner.setPushToken('push');
+  await linkrunner.setCustomerUserId('u1');
+  await linkrunner.capturePayment({ paymentId: 'p', userId: 'u1', amount: 1 });
+  await linkrunner.removePayment({ paymentId: 'p', userId: 'u1' });
+  await linkrunner.getAttributionData();
+  await linkrunner.handleDeeplink('https://a.b');
+  assert.deepEqual(
+    calls.map((call) => call[0]),
+    [
+      'early',
+      'signup',
+      'setUserData',
+      'setAdditionalData',
+      'setPushToken',
+      'setCustomerUserId',
+      'capturePayment',
+      'removePayment',
+    ]
+  );
   await linkrunner.init('token');
 });
 

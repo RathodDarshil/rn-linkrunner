@@ -19,7 +19,10 @@ final class EventQueueStore: @unchecked Sendable {
     static let maxMemoryRows = 500
     static let maxMemoryBytes = 1024 * 1024
     static let maxPayloadBytes = 256 * 1024
-    static let ttlMs: Int64 = 7 * 24 * 60 * 60 * 1000
+    static let ttlMs: Int64 = 30 * 24 * 60 * 60 * 1000
+
+    /// Pause between tries to open a database that is locked or unwritable.
+    static let reopenIntervalMs: Int64 = 30_000
 
     static let priorityHigh = 0
     static let priorityLow = 1
@@ -28,15 +31,23 @@ final class EventQueueStore: @unchecked Sendable {
     private let rowLimit: Int
     private let byteLimit: Int
     private let memoryRowLimit: Int
+    private let clock: @Sendable () -> Int64
     private let lock = NSLock()
     private var db: OpaquePointer?
-    private var openAttempted = false
+    private var recreated = false
+    private var nextOpenAt = Int64.min
+    /// Rows already sent whose delete failed; hidden from the sender until the delete works.
+    private var pendingDeletes: Set<Int64> = []
+    /// Disk ids of memory rows saved while the sender may still hold their memory id.
+    private var movedIds: [Int64: Int64] = [:]
     private var memory: [QueuedRequest] = []
     private var nextMemoryId: Int64 = -1
 
     /// The path is resolved on first use; nil keeps everything in memory.
-    init(fileURL: @escaping @Sendable () -> URL?, maxRows: Int = maxRows, maxBytes: Int = maxBytes, maxMemoryRows: Int = maxMemoryRows) {
+    init(fileURL: @escaping @Sendable () -> URL?, maxRows: Int = maxRows, maxBytes: Int = maxBytes, maxMemoryRows: Int = maxMemoryRows,
+         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
         self.fileURLProvider = fileURL
+        self.clock = clock
         self.rowLimit = maxRows
         self.byteLimit = maxBytes
         self.memoryRowLimit = maxMemoryRows
@@ -50,6 +61,9 @@ final class EventQueueStore: @unchecked Sendable {
         if let db = db { sqlite3_close(db) }
     }
 
+    private static let databaseName = "request_queue.sqlite"
+    private static let databaseSuffixes = ["", "-wal", "-shm"]
+
     static func defaultFileURL() -> URL? {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
@@ -57,13 +71,19 @@ final class EventQueueStore: @unchecked Sendable {
         var dir = support.appendingPathComponent("Linkrunner", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            #if os(iOS)
+            // Keeps the queue writable while the phone is locked, even in an app that sets complete protection.
+            for path in [dir.path] + databaseSuffixes.map({ dir.appendingPathComponent(databaseName).path + $0 }) {
+                try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: path)
+            }
+            #endif
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try dir.setResourceValues(values)
         } catch {
             return nil
         }
-        return dir.appendingPathComponent("request_queue.sqlite")
+        return dir.appendingPathComponent(databaseName)
     }
 
     var isPersistent: Bool {
@@ -81,38 +101,51 @@ final class EventQueueStore: @unchecked Sendable {
             return true
         }
         enforceCaps(db: db, incomingBytes: payload.utf8.count)
-        let sql = "INSERT INTO queue (kind, payload, created_at, attempts, next_attempt_at, priority) VALUES (?, ?, ?, 0, ?, ?)"
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            failOver()
-            insertInMemory(kind: kind, payload: payload, priority: priority, now: now)
-            return true
-        }
-        bindText(stmt, 1, kind)
-        bindText(stmt, 2, payload)
-        sqlite3_bind_int64(stmt, 3, now)
-        sqlite3_bind_int64(stmt, 4, now)
-        sqlite3_bind_int(stmt, 5, Int32(priority))
-        if sqlite3_step(stmt) != SQLITE_DONE {
-            failOver()
+        let row = QueuedRequest(id: 0, kind: kind, payload: payload, createdAt: now, attempts: 0, nextAttemptAt: now, priority: priority)
+        if insertOnDisk(db, row) == nil {
+            closeForNow()
             insertInMemory(kind: kind, payload: payload, priority: priority, now: now)
         }
         return true
     }
 
+    private func insertOnDisk(_ db: OpaquePointer, _ row: QueuedRequest) -> Int64? {
+        let sql = "INSERT INTO queue (kind, payload, created_at, attempts, next_attempt_at, priority) VALUES (?, ?, ?, ?, ?, ?)"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        bindText(stmt, 1, row.kind)
+        bindText(stmt, 2, row.payload)
+        sqlite3_bind_int64(stmt, 3, row.createdAt)
+        sqlite3_bind_int(stmt, 4, Int32(clamping: row.attempts))
+        sqlite3_bind_int64(stmt, 5, row.nextAttemptAt)
+        sqlite3_bind_int(stmt, 6, Int32(row.priority))
+        return sqlite3_step(stmt) == SQLITE_DONE ? sqlite3_last_insert_rowid(db) : nil
+    }
+
     func delete(id: Int64) {
         lock.lock(); defer { lock.unlock() }
+        let id = movedIds.removeValue(forKey: id) ?? id
         if id < 0 {
             memory.removeAll { $0.id == id }
             return
         }
+        pendingDeletes.insert(id)
         guard let db = openIfNeeded() else { return }
-        execute(db, "DELETE FROM queue WHERE id = \(id)")
+        if !deletePending(db) { closeForNow() }
+    }
+
+    private func deletePending(_ db: OpaquePointer) -> Bool {
+        guard !pendingDeletes.isEmpty else { return true }
+        let ids = pendingDeletes.map(String.init).joined(separator: ",")
+        guard execute(db, "DELETE FROM queue WHERE id IN (\(ids))") else { return false }
+        pendingDeletes.removeAll()
+        return true
     }
 
     func scheduleRetry(id: Int64, attempts: Int, nextAttemptAt: Int64) {
         lock.lock(); defer { lock.unlock() }
+        let id = movedIds.removeValue(forKey: id) ?? id
         if id < 0 {
             if let i = memory.firstIndex(where: { $0.id == id }) {
                 let r = memory[i]
@@ -122,12 +155,16 @@ final class EventQueueStore: @unchecked Sendable {
             return
         }
         guard let db = openIfNeeded() else { return }
-        execute(db, "UPDATE queue SET attempts = \(attempts), next_attempt_at = \(nextAttemptAt) WHERE id = \(id)")
+        // Without a saved delay the row would be sent again at once, so the database rests instead.
+        if !execute(db, "UPDATE queue SET attempts = \(attempts), next_attempt_at = \(nextAttemptAt) WHERE id = \(id)") {
+            closeForNow()
+        }
     }
 
-    /// Makes every row due now, keeping its attempt count.
+    /// Makes every row due now, keeping its attempt count, and tries a closed database again.
     func resetBackoff(now: Int64) {
         lock.lock(); defer { lock.unlock() }
+        nextOpenAt = .min
         memory = memory.map {
             QueuedRequest(id: $0.id, kind: $0.kind, payload: $0.payload, createdAt: $0.createdAt,
                           attempts: $0.attempts, nextAttemptAt: min($0.nextAttemptAt, now), priority: $0.priority)
@@ -157,12 +194,13 @@ final class EventQueueStore: @unchecked Sendable {
         if let db = openIfNeeded() {
             var sql = "SELECT id, kind, payload, created_at, attempts, next_attempt_at, priority FROM queue"
             if kind != nil { sql += " WHERE kind = ?" }
-            sql += " ORDER BY id ASC LIMIT 1"
+            sql += " ORDER BY id ASC LIMIT \(pendingDeletes.count + 1)"
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 if let kind = kind { bindText(stmt, 1, kind) }
-                if sqlite3_step(stmt) == SQLITE_ROW {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if pendingDeletes.contains(sqlite3_column_int64(stmt, 0)) { continue }
                     return QueuedRequest(
                         id: sqlite3_column_int64(stmt, 0),
                         kind: String(cString: sqlite3_column_text(stmt, 1)),
@@ -189,25 +227,55 @@ final class EventQueueStore: @unchecked Sendable {
 
     // MARK: - Internals
 
-    private func openIfNeeded() -> OpaquePointer? {
-        if let db = db { return db }
-        guard !openAttempted else { return nil }
-        openAttempted = true
-        guard let fileURL = fileURLProvider() else { return nil }
-        if let handle = open(fileURL) { db = handle; return handle }
-        // An unreadable file is recreated once; a second failure stays in memory.
-        removeFiles(fileURL)
-        if let handle = open(fileURL) { db = handle; return handle }
-        return nil
+    private enum OpenResult {
+        case opened(OpaquePointer)
+        case corrupt
+        /// Locked phone, full disk or a busy file: the rows in it are still good.
+        case unavailable
     }
 
-    private func open(_ url: URL) -> OpaquePointer? {
-        var handle: OpaquePointer?
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let db = handle else {
-            if let handle = handle { sqlite3_close(handle) }
+    private func openIfNeeded() -> OpaquePointer? {
+        if let db = db { return db }
+        let now = clock()
+        guard now >= nextOpenAt else { return nil }
+        guard let fileURL = fileURLProvider() else {
+            nextOpenAt = now + Self.reopenIntervalMs
             return nil
         }
+        var result = open(fileURL)
+        if case .corrupt = result, !recreated {
+            recreated = true
+            removeFiles(fileURL)
+            result = open(fileURL)
+        }
+        guard case .opened(let handle) = result, deletePending(handle), saveMemoryRows(handle) else {
+            if case .opened(let handle) = result { sqlite3_close(handle) }
+            nextOpenAt = now + Self.reopenIntervalMs
+            return nil
+        }
+        db = handle
+        return handle
+    }
+
+    /// Rows kept in memory while the database was closed go to disk, in order.
+    private func saveMemoryRows(_ db: OpaquePointer) -> Bool {
+        while let row = memory.first {
+            guard let id = insertOnDisk(db, row) else { return false }
+            movedIds[row.id] = id
+            memory.removeFirst()
+        }
+        return true
+    }
+
+    private func open(_ url: URL) -> OpenResult {
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        let status = sqlite3_open_v2(url.path, &handle, flags, nil)
+        guard status == SQLITE_OK, let db = handle else {
+            if let handle = handle { sqlite3_close(handle) }
+            return Self.failure(status)
+        }
+        sqlite3_busy_timeout(db, 1_000)
         let schema = """
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
@@ -221,33 +289,41 @@ final class EventQueueStore: @unchecked Sendable {
             priority INTEGER NOT NULL
         );
         """
-        guard sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK,
-              quickCheckPasses(db) else {
+        let failed = sqlite3_exec(db, schema, nil, nil, nil) != SQLITE_OK ? Self.failure(sqlite3_errcode(db)) : quickCheck(db)
+        if let failed = failed {
             sqlite3_close(db)
-            return nil
+            return failed
         }
-        return db
+        return .opened(db)
     }
 
-    private func quickCheckPasses(_ db: OpaquePointer) -> Bool {
+    /// Only these two codes mean the file itself is bad.
+    private static func failure(_ status: Int32) -> OpenResult {
+        let code = status & 0xff
+        return code == SQLITE_CORRUPT || code == SQLITE_NOTADB ? .corrupt : .unavailable
+    }
+
+    /// Nil when the file is healthy.
+    private func quickCheck(_ db: OpaquePointer) -> OpenResult? {
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &stmt, nil) == SQLITE_OK,
               sqlite3_step(stmt) == SQLITE_ROW,
-              let text = sqlite3_column_text(stmt, 0) else { return false }
-        return String(cString: text) == "ok"
+              let text = sqlite3_column_text(stmt, 0) else { return Self.failure(sqlite3_errcode(db)) }
+        return String(cString: text) == "ok" ? nil : .corrupt
     }
 
     private func removeFiles(_ url: URL) {
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in Self.databaseSuffixes {
             try? FileManager.default.removeItem(atPath: url.path + suffix)
         }
     }
 
-    /// Moves to memory for the rest of the process after a failed disk write.
-    private func failOver() {
+    /// Uses memory after a failed disk write until the next try to open the database.
+    private func closeForNow() {
         if let handle = db { sqlite3_close(handle) }
         db = nil
+        nextOpenAt = clock() + Self.reopenIntervalMs
     }
 
     private func insertInMemory(kind: String, payload: String, priority: Int, now: Int64) {
@@ -265,6 +341,12 @@ final class EventQueueStore: @unchecked Sendable {
     private func enforceCaps(db: OpaquePointer, incomingBytes: Int) {
         var rows = Int(scalar(db, "SELECT COUNT(*) FROM queue"))
         var bytes = Int(scalar(db, "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM queue"))
+        var dropped = 0
+        defer {
+            #if DEBUG
+            if dropped > 0 { print("Linkrunner: queue full, dropped \(dropped) oldest requests") }
+            #endif
+        }
         while rows > 0 && (rows + 1 > rowLimit || bytes + incomingBytes > byteLimit) {
             var victim = scalar(db, "SELECT id FROM queue WHERE priority = \(Self.priorityLow) ORDER BY id ASC LIMIT 1")
             if victim == 0 {
@@ -275,6 +357,7 @@ final class EventQueueStore: @unchecked Sendable {
             execute(db, "DELETE FROM queue WHERE id = \(victim)")
             rows -= 1
             bytes -= size
+            dropped += 1
         }
     }
 
@@ -286,8 +369,9 @@ final class EventQueueStore: @unchecked Sendable {
         return sqlite3_column_int64(stmt, 0)
     }
 
-    private func execute(_ db: OpaquePointer, _ sql: String) {
-        sqlite3_exec(db, sql, nil, nil, nil)
+    @discardableResult
+    private func execute(_ db: OpaquePointer, _ sql: String) -> Bool {
+        sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
     }
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)

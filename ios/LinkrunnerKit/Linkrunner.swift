@@ -169,6 +169,9 @@ public class LinkrunnerSDK: @unchecked Sendable {
     /// Requests that do not return data to the caller go through a durable queue.
     private let requestStore = EventQueueStore(fileURL: { EventQueueStore.defaultFileURL() })
     let initGate = InitGate()
+    private let heldRequests = HeldRequests()
+    private let openGate = AppOpenGate(readOnScreen: { await LinkrunnerSDK.isActive() })
+    private var attributionAnswers: AttributionAnswers!
     private var requestSender: RequestQueueSender!
     @Synchronized private var backgroundTaskId: Int? = nil
 
@@ -251,7 +254,13 @@ public class LinkrunnerSDK: @unchecked Sendable {
             onResponse: { [weak self] kind, response in
                 guard let source = kind.skanSource else { return }
                 await self?.processSKANResponse(response, source: source)
-            }
+            },
+            firstInitPending: { UserDefaults.standard.bool(forKey: LinkrunnerSDK.FIRST_INIT_PENDING_KEY) }
+        )
+        let openGate = self.openGate
+        self.attributionAnswers = AttributionAnswers(
+            isOnScreen: { await LinkrunnerSDK.isOpenOrOpening(openGate) },
+            currentOpen: { openGate.currentOpen }
         )
 #if canImport(Network)
         setupNetworkMonitoring()
@@ -344,15 +353,19 @@ public class LinkrunnerSDK: @unchecked Sendable {
     ///     the install. Use it for apps directed at children. The value is persisted:
     ///     `true` stays on until you initialize with `false`, and `nil` keeps the
     ///     stored value (off by default).
+    ///
+    /// Reports one app open, however often it is called while the app stays open. When a push or background task starts
+    /// the app, the open is reported once the user opens it; events and payments are still sent right away.
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     public func initialize(token: String, secretKey: String? = nil, keyId: String? = nil, disableIdfa: Bool? = false, debug: Bool? = false, privacyMode: Bool? = nil) async {
         // Applied before the token, so no request can be built with the old value.
         if let privacyMode = privacyMode {
             setPrivacyMode(privacyMode)
         }
-        self.token = token
         self.disableIdfa = disableIdfa ?? false
         self.debug = debug ?? false
+        applyCredentials(token: token, secretKey: secretKey, keyId: keyId)
+        queueHeldRequests()
 
         // Set app install time on first initialization
         let firstInstallTime = $appInstallTime.withLock { current -> Date? in
@@ -379,18 +392,35 @@ public class LinkrunnerSDK: @unchecked Sendable {
             await resolveODMInfo()
         }
 
-        // Only set secretKey and keyId when they are provided
+        kickQueue(resetBackoff: true)
+
+        let installInstanceId = await getLinkRunnerInstallInstanceId()
+        let outcome = await openGate.submit(
+            AppOpenGate.Request(token: token, disableIdfa: self.disableIdfa, privacyMode: self.privacyMode),
+            firstInit: isFirstInitPending(installInstanceId)
+        ) { [weak self] startedInBackground in
+            await self?.queueInit(token: token, source: "GENERAL", debug: debug, startedInBackground: startedInBackground) ?? false
+        }
+        if outcome == .waiting {
+            // The server already knows this install, so nothing needs to wait for this init.
+            initGate.release()
+        } else {
+            await initGate.waitUntilOpen(installId: installInstanceId, timeoutMs: LinkrunnerSDK.INITIALIZE_WAIT_MS)
+        }
+    }
+    
+    /// Signing is configured before the token is set, since the token is what lets the queue send.
+    func applyCredentials(token: String, secretKey: String?, keyId: String?) {
         if let secretKey = secretKey, let keyId = keyId, !secretKey.isEmpty, !keyId.isEmpty {
             self.secretKey = secretKey
             self.keyId = keyId
-            
-            // Configure request signing only when both secretKey and keyId are provided
             configureRequestSigning(secretKey: secretKey, keyId: keyId)
         }
-        kickQueue(resetBackoff: true)
-        await initApiCall(token: token, source: "GENERAL", debug: debug)
+        self.token = token
     }
-    
+
+    var isRequestSigningConfigured: Bool { requestInterceptor.isConfigured }
+
     /// Whether privacy mode is on, as set by the last `initialize` that passed it.
     public func isPrivacyModeEnabled() -> Bool {
         privacyMode
@@ -398,6 +428,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
 
     /// Sets and persists privacy mode. Internal so tests can drive it without a network call.
     func setPrivacyMode(_ enabled: Bool) {
+        // A saved answer can carry the IDFA.
+        if enabled && !privacyMode { attributionAnswers.clear() }
         privacyMode = enabled
         UserDefaults.standard.set(enabled, forKey: LinkrunnerSDK.PRIVACY_MODE_KEY)
     }
@@ -430,13 +462,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
     /// - Parameter additionalData: Any additional data to include
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     public func signup(userData: UserData, additionalData: SendableDictionary? = nil) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: Signup failed - SDK not initialized")
-            #endif
-            return
-        }
-
         guard let customerUserId = userData.customerUserId else {
             #if DEBUG
             print("Linkrunner: Signup failed - userData.id is required")
@@ -446,18 +471,15 @@ public class LinkrunnerSDK: @unchecked Sendable {
         setUserId(customerUserId)
 
         var requestData: SendableDictionary = [
-            "token": token,
             "user_data": userData.toDictionary(hashPII: self.hashPII),
             "platform": "IOS",
             "install_instance_id": await getLinkRunnerInstallInstanceId(),
             "time_since_app_install": getTimeSinceAppInstall()
         ]
         
-        var dataDict: SendableDictionary = additionalData ?? [:]
-        dataDict["device_data"] = (await deviceData()).toDictionary()
-        requestData["data"] = dataDict
+        if let additionalData = additionalData { requestData["data"] = additionalData }
 
-        enqueue(.signup, body: requestData)
+        await submit(.signup, body: requestData)
     }
     
     /// Set user data in Linkrunner.
@@ -468,13 +490,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
     /// - Parameter userData: User data to set
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     public func setUserData(_ userData: UserData) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: setUserData failed - SDK not initialized")
-            #endif
-            return
-        }
-
         // Only a real id replaces the stored customer user id; an id-less call must not
         // clear it (the Keychain helper deletes the key on nil/empty).
         if let customerUserId = userData.customerUserId {
@@ -482,24 +497,15 @@ public class LinkrunnerSDK: @unchecked Sendable {
         }
 
         let requestData: SendableDictionary = [
-            "token": token,
             "user_data": userData.toDictionary(hashPII: self.hashPII),
-            "device_data": (await deviceData()).toDictionary(),
             "install_instance_id": await getLinkRunnerInstallInstanceId()
         ]
         
-        enqueue(.setUserData, body: requestData)
+        await submit(.setUserData, body: requestData)
     }
 
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     public func setCustomerUserId(_ userId: String) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: setCustomerUserId failed - SDK not initialized")
-            #endif
-            return
-        }
-
         if userId.isEmpty {
             #if DEBUG
             print("Linkrunner: setCustomerUserId failed - userId is empty")
@@ -507,20 +513,22 @@ public class LinkrunnerSDK: @unchecked Sendable {
             return
         }
 
-        if let existing = getUserId(), existing == userId {
+        let unsentId = UserDefaults.standard.string(forKey: LinkrunnerSDK.UNSENT_CUSTOMER_USER_ID_KEY)
+        if let existing = getUserId(), existing == userId, unsentId != userId {
             return
         }
 
+        // Kept until the request is saved, so an id held in memory when the app is killed is sent on the next call.
+        UserDefaults.standard.set(userId, forKey: LinkrunnerSDK.UNSENT_CUSTOMER_USER_ID_KEY)
         setUserId(userId)
 
         let requestData: SendableDictionary = [
-            "token": token,
             "user_id": userId,
             "platform": "IOS",
             "install_instance_id": await getLinkRunnerInstallInstanceId()
         ]
 
-        enqueue(.setCustomerUserId, body: requestData)
+        await submit(.setCustomerUserId, body: requestData)
     }
 
     /// Set additional integration data
@@ -528,13 +536,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
     /// - Returns: The response from the server, if any
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     public func setAdditionalData(_ integrationData: IntegrationData) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: setAdditionalData failed - SDK not initialized")
-            #endif
-            return
-        }
-        
         let integrationDict = integrationData.toDictionary()
         if integrationDict.isEmpty {
             #if DEBUG
@@ -545,13 +546,12 @@ public class LinkrunnerSDK: @unchecked Sendable {
         
         let installInstanceId = await getLinkRunnerInstallInstanceId()
         let requestData: SendableDictionary = [
-            "token": token,
             "install_instance_id": installInstanceId,
             "integration_info": integrationDict,
             "platform": "IOS"
         ]
         
-        enqueue(.integrations, body: requestData)
+        await submit(.integrations, body: requestData)
     }
     
     /// Request App Tracking Transparency permission
@@ -616,13 +616,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
         eventData: SendableDictionary? = nil,
         eventId: String? = nil
     ) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: trackEvent failed - SDK not initialized")
-            #endif
-            return
-        }
-        
         if eventName.isEmpty {
             #if DEBUG
             print("Linkrunner: trackEvent failed - Event name is required")
@@ -644,18 +637,15 @@ public class LinkrunnerSDK: @unchecked Sendable {
         }
 
         var requestData: SendableDictionary = [
-            "token": token,
             "event_name": eventName,
             "event_data": sentEventData as Any,
-            "device_data": (await deviceData()).toDictionary(),
             "install_instance_id": await getLinkRunnerInstallInstanceId(),
             "time_since_app_install": getTimeSinceAppInstall(),
             "platform": "IOS"
         ]
         
-        if let eventId = eventId, !eventId.isEmpty {
-            requestData["event_id"] = eventId
-        }
+        // The backend counts one event per id, so a resend after a lost response is not a second event.
+        requestData["event_id"] = eventId.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString.lowercased()
 
         let userId = getUserId().flatMap { $0.isEmpty ? nil : $0 }
         if let userId = userId {
@@ -672,7 +662,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         }
 
         let priority = payment == nil ? EventQueueStore.priorityLow : EventQueueStore.priorityHigh
-        if enqueue(.event, body: requestData, priority: priority) {
+        if await submit(.event, body: requestData, priority: priority) {
             #if DEBUG
             print("Linkrunner: Queued event", eventName)
             #endif
@@ -697,13 +687,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
         status: PaymentStatus = .completed,
         eventData: SendableDictionary? = nil
     ) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: capturePayment failed - SDK not initialized")
-            #endif
-            return
-        }
-
         guard !paymentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             #if DEBUG
             print("Linkrunner: capturePayment failed - paymentId is required")
@@ -714,7 +697,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
         let resolvedUserId = userId.isEmpty ? (getUserId() ?? "") : userId
 
         var requestData: SendableDictionary = [
-            "token": token,
             "user_id": resolvedUserId,
             "platform": "IOS",
             "amount": amount,
@@ -727,11 +709,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
         requestData["type"] = type.rawValue
         requestData["status"] = status.rawValue
         
-        var dataDict: SendableDictionary = [:]
-        dataDict["device_data"] = (await deviceData()).toDictionary()
-        requestData["data"] = dataDict
-        
-        enqueue(.capturePayment, body: requestData)
+        await submit(.capturePayment, body: requestData)
     }
     
     /// Remove a captured payment
@@ -741,13 +719,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     @available(*, deprecated, message: "Send the same paymentId with status PAYMENT_CANCELLED through trackEvent(eventName:eventData:)")
     public func removePayment(userId: String, paymentId: String? = nil) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: removePayment failed - SDK not initialized")
-            #endif
-            return
-        }
-        
         if paymentId == nil && userId.isEmpty {
             #if DEBUG
             print("Linkrunner: removePayment failed - Either paymentId or userId must be provided")
@@ -756,7 +727,6 @@ public class LinkrunnerSDK: @unchecked Sendable {
         }
         
         var requestData: SendableDictionary = [
-            "token": token,
             "user_id": userId,
             "platform": "IOS",
             "install_instance_id": await getLinkRunnerInstallInstanceId()
@@ -766,24 +736,13 @@ public class LinkrunnerSDK: @unchecked Sendable {
             requestData["payment_id"] = paymentId
         }
         
-        var dataDict: SendableDictionary = [:]
-        dataDict["device_data"] = (await deviceData()).toDictionary()
-        requestData["data"] = dataDict
-        
-        enqueue(.removePayment, body: requestData)
+        await submit(.removePayment, body: requestData)
     }
     
     /// Update the push notification token for the current user
     /// - Parameter pushToken: The push notification token to be associated with the user
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     public func setPushToken(_ pushToken: String) async {
-        guard let token = self.token else {
-            #if DEBUG
-            print("Linkrunner: setPushToken failed - SDK not initialized")
-            #endif
-            return
-        }
-        
         if pushToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             #if DEBUG
             print("Linkrunner: setPushToken failed - Push token cannot be empty")
@@ -792,16 +751,16 @@ public class LinkrunnerSDK: @unchecked Sendable {
         }
         
         let requestData: SendableDictionary = [
-            "token": token,
             "push_token": pushToken,
             "platform": "IOS",
             "install_instance_id": await getLinkRunnerInstallInstanceId()
         ]
         
-        enqueue(.pushToken, body: requestData)
+        await submit(.pushToken, body: requestData)
     }
     
-    /// Fetches attribution data for the current installation
+    /// Fetches attribution data for the current installation. In the background, and once an answer was received
+    /// 24 hours or more after install, this is the answer saved on the device; it is refreshed while the app is on screen.
     /// - Returns: The attribution data response
     /// to ensure backward compatibility we return empty LRAttributionDataResponse on error
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
@@ -817,38 +776,17 @@ public class LinkrunnerSDK: @unchecked Sendable {
             )
         }
         
-        await waitForInitSent(timeoutMs: LinkrunnerSDK.DIRECT_CALL_INIT_WAIT_MS)
-
-        let requestData: SendableDictionary = [
-            "token": token,
-            "platform": "IOS",
-            "install_instance_id": await getLinkRunnerInstallInstanceId(),
-            "device_data": (await deviceData()).toDictionary(),
-            "debug": self.debug
-        ]
-
+        let installInstanceId = await getLinkRunnerInstallInstanceId()
+        let key = AttributionAnswers.key([token, installInstanceId, "\(privacyMode)", "\(disableIdfa)", getATTStatus() ?? ""])
         do {
-            let response = try await makeRequestWithoutRetry(
-                endpoint: "/api/client/attribution-data",
-                body: requestData
-            )
-            
-            #if DEBUG
-            print("LinkrunnerKit: Fetching attribution data")
-            #endif
-            
-            if let data = response["data"] as? SendableDictionary {
-                return try LRAttributionDataResponse(dictionary: data)
-            } else {
-                #if DEBUG
-                print("GetAttributionData: Invalid response")
-                #endif
-                return LRAttributionDataResponse(
-                    attributionSource: "Error getting attribution data",
-                    campaignData: nil,
-                    deeplink: nil
-                )
+            let data = try await attributionAnswers.get(
+                key: key,
+                installedAt: Int64(getAppInstallTime().timeIntervalSince1970 * 1000)
+            ) { [weak self] in
+                guard let self = self else { throw LinkrunnerError.invalidResponse }
+                return try await self.fetchAttributionData(token: token, installInstanceId: installInstanceId)
             }
+            return try LRAttributionDataResponse(dictionary: data)
         } catch {
             #if DEBUG
             print("GetAttributionData: Failed to fetch attribution data - Error: \(error)")
@@ -861,6 +799,31 @@ public class LinkrunnerSDK: @unchecked Sendable {
         }
     }
     
+    private func fetchAttributionData(token: String, installInstanceId: String) async throws -> SendableDictionary {
+        await waitForInitSent(timeoutMs: LinkrunnerSDK.DIRECT_CALL_INIT_WAIT_MS)
+
+        let requestData: SendableDictionary = [
+            "token": token,
+            "platform": "IOS",
+            "install_instance_id": installInstanceId,
+            "device_data": (await deviceData()).toDictionary(),
+            "debug": self.debug
+        ]
+        let response = try await makeRequestWithoutRetry(
+            endpoint: "/api/client/attribution-data",
+            body: requestData
+        )
+
+        #if DEBUG
+        print("LinkrunnerKit: Fetching attribution data")
+        #endif
+
+        guard let data = response["data"] as? SendableDictionary else { throw LinkrunnerError.invalidResponse }
+        // Read here too, so an answer the app cannot use is never saved.
+        _ = try LRAttributionDataResponse(dictionary: data)
+        return data
+    }
+
     /// Handle a deeplink for re-engagement attribution.
     /// Call this method when the app is opened via a deeplink, regardless of app state.
     /// - Parameter url: The full deeplink URL that opened the app
@@ -904,6 +867,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
                 endpoint: "/api/client/handle-deeplink",
                 body: requestData
             )
+            // A deep link can change the attribution.
+            attributionAnswers.clear()
             
             #if DEBUG
             print("Linkrunner: handleDeeplink successful")
@@ -932,8 +897,9 @@ public class LinkrunnerSDK: @unchecked Sendable {
     // MARK: - Private Methods
     
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
-    private func initApiCall(token: String, source: String, link: String? = nil, debug: Bool? = false) async {
-        let deviceDataDict = (await deviceData()).toDictionary()
+    private func queueInit(token: String, source: String, link: String? = nil, debug: Bool? = false, startedInBackground: Bool?) async -> Bool {
+        var deviceDataDict = (await deviceData()).toDictionary()
+        if let startedInBackground = startedInBackground { deviceDataDict["started_in_background"] = startedInBackground }
         let installInstanceId = await getLinkRunnerInstallInstanceId()
         
         var requestData: SendableDictionary = [
@@ -951,8 +917,10 @@ public class LinkrunnerSDK: @unchecked Sendable {
             requestData["link"] = link
         }
 
-        enqueue(.initialize, body: requestData)
-        await initGate.waitUntilOpen(installId: installInstanceId, timeoutMs: LinkrunnerSDK.INITIALIZE_WAIT_MS)
+        guard enqueue(.initialize, body: requestData) else { return false }
+        // Kept while the init is only in memory, so the next launch can send it again.
+        if requestStore.isPersistent { UserDefaults.standard.removeObject(forKey: LinkrunnerSDK.FIRST_INIT_PENDING_KEY) }
+        return true
     }
     
     /// Resolve the Google ODM value for this install, if one is available.
@@ -1061,10 +1029,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
             throw LinkrunnerError.invalidUrl
         }
         
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.addValue("application/json", forHTTPHeaderField: "Accept")
+        var request = Self.clientRequest(url: url, body: body)
         
         do {
             request.httpBody = try JSONSerialization.data(
@@ -1133,10 +1098,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
             throw LinkrunnerError.invalidUrl
         }
         
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.addValue("application/json", forHTTPHeaderField: "Accept")
+        var request = Self.clientRequest(url: url, body: body)
         
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -1242,7 +1204,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
     }
     
     private func getPackageVersion() -> String {
-        return "5.3.2" // Swift package version
+        return "5.4.0" // Swift package version
     }
     
     private func getAppVersion() -> String {
@@ -1254,7 +1216,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
 
 @available(iOS 15.0, *)
 extension LinkrunnerSDK {
-    func deviceData() async -> DeviceData {
+    /// `askForTracking` false leaves the ATT prompt to init, so a call is saved without waiting for the user's answer.
+    func deviceData(askForTracking: Bool = true) async -> DeviceData {
 #if canImport(UIKit)
         let info = await staticDeviceInfo()
         let privacyMode = self.privacyMode
@@ -1273,7 +1236,7 @@ extension LinkrunnerSDK {
         // Privacy mode also guarantees the ATT prompt is never requested here.
         if !self.disableIdfa && !privacyMode {
 #if canImport(AppTrackingTransparency)
-            if ATTrackingManager.trackingAuthorizationStatus == .notDetermined {
+            if askForTracking && ATTrackingManager.trackingAuthorizationStatus == .notDetermined {
                 await withCheckedContinuation { continuation in
                     DispatchQueue.main.async {
                         ATTrackingManager.requestTrackingAuthorization { _ in
@@ -1430,19 +1393,34 @@ extension LinkrunnerSDK {
 extension LinkrunnerSDK {
     private static let STORAGE_KEY = "linkrunner_install_instance_id"
     private static let DEEPLINK_URL_STORAGE_KEY = "linkrunner_deeplink_url"
+    /// Written with a new id and removed once its first init is saved; ids from older SDK versions never have it.
+    static let FIRST_INIT_PENDING_KEY = "linkrunner_first_init_pending"
     private static let ID_LENGTH = 20
+    private static let installIdLock = NSLock()
     
     private func getLinkRunnerInstallInstanceId() async -> String {
-        if let installInstanceId = UserDefaults.standard.string(forKey: LinkrunnerSDK.STORAGE_KEY) {
+        LinkrunnerSDK.installInstanceId(in: .standard)
+    }
+
+    /// Locked, so two calls at the same time on a new install get the same id.
+    static func installInstanceId(in defaults: UserDefaults) -> String {
+        installIdLock.lock(); defer { installIdLock.unlock() }
+        if let installInstanceId = defaults.string(forKey: STORAGE_KEY) {
             return installInstanceId
         }
-        
-        let installInstanceId = generateRandomString(length: LinkrunnerSDK.ID_LENGTH)
-        UserDefaults.standard.set(installInstanceId, forKey: LinkrunnerSDK.STORAGE_KEY)
+
+        let installInstanceId = generateRandomString(length: ID_LENGTH)
+        // Written before the id, so a kill in between never leaves an id without it.
+        defaults.set(true, forKey: FIRST_INIT_PENDING_KEY)
+        defaults.set(installInstanceId, forKey: STORAGE_KEY)
         return installInstanceId
     }
+
+    private func isFirstInitPending(_ installInstanceId: String) -> Bool {
+        UserDefaults.standard.bool(forKey: LinkrunnerSDK.FIRST_INIT_PENDING_KEY) && !initGate.isSent(installId: installInstanceId)
+    }
     
-    private func generateRandomString(length: Int) -> String {
+    private static func generateRandomString(length: Int) -> String {
         let chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         return String((0..<length).map { _ in
             chars.randomElement()!
@@ -1450,6 +1428,7 @@ extension LinkrunnerSDK {
     }
     
     private static let USER_ID_STORAGE_KEY = "linkrunner_user_id"
+    static let UNSENT_CUSTOMER_USER_ID_KEY = "linkrunner_unsent_customer_user_id"
 
     private func setUserId(_ userId: String?) {
         KeychainHelper.set(userId, forKey: LinkrunnerSDK.USER_ID_STORAGE_KEY)
@@ -1518,7 +1497,8 @@ extension LinkrunnerSDK {
     }
     
     private func getTimeSinceAppInstall() -> TimeInterval {
-        guard let installTime = appInstallTime else {
+        // Not read into memory yet when a call comes before `initialize`.
+        guard let installTime = appInstallTime ?? UserDefaults.standard.object(forKey: LinkrunnerSDK.APP_INSTALL_TIME_KEY) as? Date else {
             return 0
         }
         return Date().timeIntervalSince(installTime)
@@ -1583,6 +1563,46 @@ extension LinkrunnerSDK {
         Task { await sender.kick(resetBackoff: resetBackoff) }
     }
 
+    static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    /// Saves a call to the queue, or holds it in memory when `initialize` has not been called yet.
+    @discardableResult
+    private func submit(_ kind: QueuedRequestKind, body: SendableDictionary, priority: Int = EventQueueStore.priorityHigh) async -> Bool {
+        let request = HeldRequest(kind: kind, body: body, priority: priority)
+        if heldRequests.hold(request) { return true }
+        await heldRequests.waitUntilSaved()
+        return await enqueue(request)
+    }
+
+    /// Called once the token is set. Device data is read here, so it follows the settings given to `initialize`.
+    private func queueHeldRequests() {
+        heldRequests.release { held in
+            // The init asks for tracking, so a held signup never keeps the calls behind it waiting for the user's answer.
+            Task { for request in held { await enqueue(request, askForTracking: false) } }
+        }
+    }
+
+    @discardableResult
+    private func enqueue(_ request: HeldRequest, askForTracking: Bool = true) async -> Bool {
+        var body = request.body
+        switch request.kind {
+        case .event, .setUserData:
+            body["device_data"] = (await deviceData(askForTracking: false)).toDictionary()
+        case .signup, .capturePayment, .removePayment:
+            var data = body["data"] as? SendableDictionary ?? [:]
+            data["device_data"] = (await deviceData(askForTracking: askForTracking && request.kind == .signup)).toDictionary()
+            body["data"] = data
+        default:
+            break
+        }
+        let saved = enqueue(request.kind, body: body, priority: request.priority)
+        if saved, request.kind == .setCustomerUserId,
+           UserDefaults.standard.string(forKey: LinkrunnerSDK.UNSENT_CUSTOMER_USER_ID_KEY) == body["user_id"] as? String {
+            UserDefaults.standard.removeObject(forKey: LinkrunnerSDK.UNSENT_CUSTOMER_USER_ID_KEY)
+        }
+        return saved
+    }
+
     /// Saves the request without its token and returns once it is on disk.
     @discardableResult
     func enqueue(_ kind: QueuedRequestKind, body: SendableDictionary, priority: Int = EventQueueStore.priorityHigh) -> Bool {
@@ -1598,8 +1618,7 @@ extension LinkrunnerSDK {
             #endif
             return false
         }
-        requestStore.insert(kind: kind.rawValue, payload: payload, priority: priority,
-                            now: Int64(Date().timeIntervalSince1970 * 1000))
+        requestStore.insert(kind: kind.rawValue, payload: payload, priority: priority, now: Self.nowMs())
         kickQueue()
         return true
     }
@@ -1613,16 +1632,29 @@ extension LinkrunnerSDK {
         return String(data: data, encoding: .utf8)
     }
 
+    /// A POST that names its project and install in headers too, so it can be identified without reading the body.
+    static func clientRequest(url: URL, body: SendableDictionary) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.addValue("application/json", forHTTPHeaderField: "Accept")
+        for (header, key) in [("X-LR-Project-Token", "token"), ("X-LR-Install-Id", "install_instance_id")] {
+            // A value HTTP cannot carry is left out of the headers, so the request itself is still sent.
+            guard let value = body[key] as? String,
+                  value.contains(where: { $0 != " " }),
+                  value.unicodeScalars.allSatisfy({ (0x20...0x7E).contains($0.value) }) else { continue }
+            request.setValue(value, forHTTPHeaderField: header)
+        }
+        return request
+    }
+
     /// One attempt with no retry; the queue owns retries.
     @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
     func sendOnce(endpoint: String, body: SendableDictionary) async throws -> (Int, SendableDictionary?) {
         guard let url = URL(string: baseUrl + endpoint) else {
             throw URLError(.badURL)
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.addValue("application/json", forHTTPHeaderField: "Accept")
+        var request = Self.clientRequest(url: url, body: body)
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await requestInterceptor.signAndSendRequest(request)
         guard let http = response as? HTTPURLResponse else {
@@ -1644,16 +1676,42 @@ extension LinkrunnerSDK {
 #if canImport(UIKit)
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.openGate.onAppShown()
+            self?.kickQueue(resetBackoff: true)
+        }
+        // The queue file cannot be opened before the first unlock after a restart.
+        center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: nil) { [weak self] _ in
             self?.kickQueue(resetBackoff: true)
         }
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
             self?.kickQueue()
         }
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.openGate.onAppLeft()
             self?.beginBackgroundTask()
             self?.kickQueue(resetBackoff: true)
         }
 #endif
+    }
+
+    /// Without a UIApplication there is nothing to wait for, so the app counts as on screen.
+    @MainActor
+    private static func isActive() -> Bool {
+#if canImport(UIKit)
+        guard let app = sharedApplication() else { return true }
+        return app.applicationState == .active
+#else
+        return true
+#endif
+    }
+
+    /// A user launch calls the SDK just before the app becomes active, so this waits up to a second for that.
+    private static func isOpenOrOpening(_ gate: AppOpenGate) async -> Bool {
+        for _ in 0..<10 {
+            if await gate.isOnScreen() { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return await gate.isOnScreen()
     }
 
 #if canImport(UIKit)
