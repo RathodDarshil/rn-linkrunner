@@ -10,7 +10,12 @@ struct QueuedRequest: Equatable, Sendable {
     let attempts: Int
     let nextAttemptAt: Int64
     let priority: Int
+    /// 401 and 403 answers so far; offline and server failures must not use up these tries.
+    var authFailures = 0
 }
+
+/// The database cannot be read right now, so it is not known what is in it.
+struct QueueUnavailable: Error {}
 
 /// Durable FIFO of SDK requests backed by SQLite, with a bounded in-memory fallback.
 final class EventQueueStore: @unchecked Sendable {
@@ -26,6 +31,7 @@ final class EventQueueStore: @unchecked Sendable {
 
     static let priorityHigh = 0
     static let priorityLow = 1
+    private static let initKind = QueuedRequestKind.initialize.rawValue
 
     private let fileURLProvider: @Sendable () -> URL?
     private let rowLimit: Int
@@ -93,24 +99,24 @@ final class EventQueueStore: @unchecked Sendable {
 
     // MARK: - Writes
 
+    /// False when the queue is full and a plain event would have pushed out something more important.
     @discardableResult
     func insert(kind: String, payload: String, priority: Int, now: Int64) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let db = openIfNeeded() else {
-            insertInMemory(kind: kind, payload: payload, priority: priority, now: now)
-            return true
+            return insertInMemory(kind: kind, payload: payload, priority: priority, now: now)
         }
-        enforceCaps(db: db, incomingBytes: payload.utf8.count)
+        guard makeRoom(db: db, incomingBytes: payload.utf8.count, incomingPriority: priority) else { return false }
         let row = QueuedRequest(id: 0, kind: kind, payload: payload, createdAt: now, attempts: 0, nextAttemptAt: now, priority: priority)
         if insertOnDisk(db, row) == nil {
             closeForNow()
-            insertInMemory(kind: kind, payload: payload, priority: priority, now: now)
+            return insertInMemory(kind: kind, payload: payload, priority: priority, now: now)
         }
         return true
     }
 
     private func insertOnDisk(_ db: OpaquePointer, _ row: QueuedRequest) -> Int64? {
-        let sql = "INSERT INTO queue (kind, payload, created_at, attempts, next_attempt_at, priority) VALUES (?, ?, ?, ?, ?, ?)"
+        let sql = "INSERT INTO queue (kind, payload, created_at, attempts, next_attempt_at, priority, auth_failures) VALUES (?, ?, ?, ?, ?, ?, ?)"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
@@ -120,6 +126,7 @@ final class EventQueueStore: @unchecked Sendable {
         sqlite3_bind_int(stmt, 4, Int32(clamping: row.attempts))
         sqlite3_bind_int64(stmt, 5, row.nextAttemptAt)
         sqlite3_bind_int(stmt, 6, Int32(row.priority))
+        sqlite3_bind_int(stmt, 7, Int32(clamping: row.authFailures))
         return sqlite3_step(stmt) == SQLITE_DONE ? sqlite3_last_insert_rowid(db) : nil
     }
 
@@ -143,20 +150,21 @@ final class EventQueueStore: @unchecked Sendable {
         return true
     }
 
-    func scheduleRetry(id: Int64, attempts: Int, nextAttemptAt: Int64) {
+    func scheduleRetry(id: Int64, attempts: Int, nextAttemptAt: Int64, authFailures: Int = 0) {
         lock.lock(); defer { lock.unlock() }
         let id = movedIds.removeValue(forKey: id) ?? id
         if id < 0 {
             if let i = memory.firstIndex(where: { $0.id == id }) {
                 let r = memory[i]
                 memory[i] = QueuedRequest(id: r.id, kind: r.kind, payload: r.payload, createdAt: r.createdAt,
-                                          attempts: attempts, nextAttemptAt: nextAttemptAt, priority: r.priority)
+                                          attempts: attempts, nextAttemptAt: nextAttemptAt, priority: r.priority,
+                                          authFailures: authFailures)
             }
             return
         }
         guard let db = openIfNeeded() else { return }
         // Without a saved delay the row would be sent again at once, so the database rests instead.
-        if !execute(db, "UPDATE queue SET attempts = \(attempts), next_attempt_at = \(nextAttemptAt) WHERE id = \(id)") {
+        if !execute(db, "UPDATE queue SET attempts = \(attempts), next_attempt_at = \(nextAttemptAt), auth_failures = \(authFailures) WHERE id = \(id)") {
             closeForNow()
         }
     }
@@ -167,7 +175,8 @@ final class EventQueueStore: @unchecked Sendable {
         nextOpenAt = .min
         memory = memory.map {
             QueuedRequest(id: $0.id, kind: $0.kind, payload: $0.payload, createdAt: $0.createdAt,
-                          attempts: $0.attempts, nextAttemptAt: min($0.nextAttemptAt, now), priority: $0.priority)
+                          attempts: $0.attempts, nextAttemptAt: min($0.nextAttemptAt, now), priority: $0.priority,
+                          authFailures: $0.authFailures)
         }
         guard let db = openIfNeeded() else { return }
         execute(db, "UPDATE queue SET next_attempt_at = \(now) WHERE next_attempt_at > \(now)")
@@ -191,39 +200,44 @@ final class EventQueueStore: @unchecked Sendable {
     /// Oldest row overall, or the oldest row of `kind` when given. Memory rows come after disk rows.
     func first(kind: String? = nil) -> QueuedRequest? {
         lock.lock(); defer { lock.unlock() }
-        return row(kind: kind, newest: false) ?? memory.first { kind == nil || $0.kind == kind }
+        let saved = try? row(kind: kind, newest: false)
+        return saved ?? memory.first { kind == nil || $0.kind == kind }
     }
 
-    /// The row of `kind` that was saved last.
-    func newest(kind: String) -> QueuedRequest? {
+    /// The row of `kind` that was saved last. Throws when the database cannot be read.
+    func newest(kind: String) throws -> QueuedRequest? {
         lock.lock(); defer { lock.unlock() }
-        let saved = row(kind: kind, newest: true)
-        return memory.last { $0.kind == kind } ?? saved
+        // Read first, since opening the database moves memory rows into it.
+        let saved = Result { try row(kind: kind, newest: true) }
+        return try memory.last { $0.kind == kind } ?? saved.get()
     }
 
-    private func row(kind: String?, newest: Bool) -> QueuedRequest? {
-        if let db = openIfNeeded() {
-            var sql = "SELECT id, kind, payload, created_at, attempts, next_attempt_at, priority FROM queue"
-            if kind != nil { sql += " WHERE kind = ?" }
-            sql += " ORDER BY id \(newest ? "DESC" : "ASC") LIMIT \(pendingDeletes.count + 1)"
-            var stmt: OpaquePointer?
-            defer { sqlite3_finalize(stmt) }
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                if let kind = kind { bindText(stmt, 1, kind) }
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    if pendingDeletes.contains(sqlite3_column_int64(stmt, 0)) { continue }
-                    return QueuedRequest(
-                        id: sqlite3_column_int64(stmt, 0),
-                        kind: String(cString: sqlite3_column_text(stmt, 1)),
-                        payload: String(cString: sqlite3_column_text(stmt, 2)),
-                        createdAt: sqlite3_column_int64(stmt, 3),
-                        attempts: Int(sqlite3_column_int(stmt, 4)),
-                        nextAttemptAt: sqlite3_column_int64(stmt, 5),
-                        priority: Int(sqlite3_column_int(stmt, 6))
-                    )
-                }
+    private func row(kind: String?, newest: Bool) throws -> QueuedRequest? {
+        guard let db = openIfNeeded() else { throw QueueUnavailable() }
+        var sql = "SELECT id, kind, payload, created_at, attempts, next_attempt_at, priority, auth_failures FROM queue"
+        if kind != nil { sql += " WHERE kind = ?" }
+        sql += " ORDER BY id \(newest ? "DESC" : "ASC") LIMIT \(pendingDeletes.count + 1)"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw QueueUnavailable() }
+        if let kind = kind { bindText(stmt, 1, kind) }
+        var status = sqlite3_step(stmt)
+        while status == SQLITE_ROW {
+            if !pendingDeletes.contains(sqlite3_column_int64(stmt, 0)) {
+                return QueuedRequest(
+                    id: sqlite3_column_int64(stmt, 0),
+                    kind: String(cString: sqlite3_column_text(stmt, 1)),
+                    payload: String(cString: sqlite3_column_text(stmt, 2)),
+                    createdAt: sqlite3_column_int64(stmt, 3),
+                    attempts: Int(sqlite3_column_int(stmt, 4)),
+                    nextAttemptAt: sqlite3_column_int64(stmt, 5),
+                    priority: Int(sqlite3_column_int(stmt, 6)),
+                    authFailures: Int(sqlite3_column_int(stmt, 7))
+                )
             }
+            status = sqlite3_step(stmt)
         }
+        guard status == SQLITE_DONE else { throw QueueUnavailable() }
         return nil
     }
 
@@ -300,12 +314,21 @@ final class EventQueueStore: @unchecked Sendable {
             priority INTEGER NOT NULL
         );
         """
-        let failed = sqlite3_exec(db, schema, nil, nil, nil) != SQLITE_OK ? Self.failure(sqlite3_errcode(db)) : quickCheck(db)
+        let ready = sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK && addMissingColumn(db)
+        let failed = ready ? quickCheck(db) : Self.failure(sqlite3_errcode(db))
         if let failed = failed {
             sqlite3_close(db)
             return failed
         }
         return .opened(db)
+    }
+
+    /// Files made by older SDK versions do not have this column. Those versions can still use the file with it.
+    private func addMissingColumn(_ db: OpaquePointer) -> Bool {
+        var stmt: OpaquePointer?
+        let exists = sqlite3_prepare_v2(db, "SELECT auth_failures FROM queue LIMIT 0", -1, &stmt, nil) == SQLITE_OK
+        sqlite3_finalize(stmt)
+        return exists || execute(db, "ALTER TABLE queue ADD COLUMN auth_failures INTEGER NOT NULL DEFAULT 0")
     }
 
     /// Only these two codes mean the file itself is bad.
@@ -337,19 +360,23 @@ final class EventQueueStore: @unchecked Sendable {
         nextOpenAt = clock() + Self.reopenIntervalMs
     }
 
-    private func insertInMemory(kind: String, payload: String, priority: Int, now: Int64) {
+    private func insertInMemory(kind: String, payload: String, priority: Int, now: Int64) -> Bool {
         var bytes = memory.reduce(0) { $0 + $1.payload.utf8.count } + payload.utf8.count
         while !memory.isEmpty && (memory.count >= memoryRowLimit || bytes > Self.maxMemoryBytes) {
-            let i = memory.firstIndex(where: { $0.priority == Self.priorityLow }) ?? 0
+            let low = memory.firstIndex { $0.priority == Self.priorityLow }
+            if low == nil && priority == Self.priorityLow { return false }
+            let i = low ?? memory.firstIndex { $0.kind != Self.initKind } ?? 0
             bytes -= memory[i].payload.utf8.count
             memory.remove(at: i)
         }
         memory.append(QueuedRequest(id: nextMemoryId, kind: kind, payload: payload, createdAt: now,
                                     attempts: 0, nextAttemptAt: now, priority: priority))
         nextMemoryId -= 1
+        return true
     }
 
-    private func enforceCaps(db: OpaquePointer, incomingBytes: Int) {
+    /// Drops plain events first and an init last. False when that is not enough room for a plain event.
+    private func makeRoom(db: OpaquePointer, incomingBytes: Int, incomingPriority: Int) -> Bool {
         var rows = Int(scalar(db, "SELECT COUNT(*) FROM queue"))
         var bytes = Int(scalar(db, "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM queue"))
         var dropped = 0
@@ -361,15 +388,17 @@ final class EventQueueStore: @unchecked Sendable {
         while rows > 0 && (rows + 1 > rowLimit || bytes + incomingBytes > byteLimit) {
             var victim = scalar(db, "SELECT id FROM queue WHERE priority = \(Self.priorityLow) ORDER BY id ASC LIMIT 1")
             if victim == 0 {
-                victim = scalar(db, "SELECT id FROM queue ORDER BY id ASC LIMIT 1")
+                if incomingPriority == Self.priorityLow { return false }
+                victim = scalar(db, "SELECT id FROM queue ORDER BY kind = '\(Self.initKind)' ASC, id ASC LIMIT 1")
             }
-            guard victim != 0 else { return }
+            guard victim != 0 else { return true }
             let size = Int(scalar(db, "SELECT LENGTH(payload) FROM queue WHERE id = \(victim)"))
             execute(db, "DELETE FROM queue WHERE id = \(victim)")
             rows -= 1
             bytes -= size
             dropped += 1
         }
+        return true
     }
 
     private func scalar(_ db: OpaquePointer, _ sql: String) -> Int64 {

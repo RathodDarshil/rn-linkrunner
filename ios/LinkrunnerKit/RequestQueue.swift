@@ -61,7 +61,10 @@ final class HeldRequests: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !released else { return false }
         if requests.count >= maxRequests {
-            requests.remove(at: requests.firstIndex { $0.priority == EventQueueStore.priorityLow } ?? 0)
+            let low = requests.firstIndex { $0.priority == EventQueueStore.priorityLow }
+            // A plain event never pushes out a payment or a signup.
+            if low == nil && request.priority == EventQueueStore.priorityLow { return true }
+            requests.remove(at: low ?? 0)
         }
         requests.append(request)
         return true
@@ -172,8 +175,6 @@ actor RequestQueueSender {
     private var resetPending = false
     private var lastSendAt: Int64 = 0
     private var gateWaitStartedAt: Int64?
-    /// 401 and 403 answers per row; offline and server failures must not use up these tries.
-    private var authFailures: [Int64: Int] = [:]
     private var idleHandler: (@Sendable () -> Void)?
 
     init(
@@ -244,6 +245,10 @@ actor RequestQueueSender {
                 continue
             }
             let now = clock()
+            if row.createdAt < now - EventQueueStore.ttlMs {
+                store.delete(id: row.id)
+                continue
+            }
             let wait = row.nextAttemptAt - now
             // No retry waits longer than this, so a later time means the device clock moved back and the row is due.
             if wait > 0 && wait <= 2 * config.backoffMaxMs {
@@ -305,17 +310,17 @@ actor RequestQueueSender {
         let outcome: QueueSendOutcome
         var response: SendableDictionary?
         var status = 0
+        var authFailures = row.authFailures
         do {
             let result = try await transport(kind.endpoint, body)
             status = result.0
             response = result.1
-            if status == 401 || status == 403 { authFailures[row.id, default: 0] += 1 }
-            outcome = Self.classify(status: status, canRetryAuth: authFailures[row.id, default: 0] < config.maxAuthAttempts)
+            if status == 401 || status == 403 { authFailures += 1 }
+            outcome = Self.classify(status: status, canRetryAuth: authFailures < config.maxAuthAttempts)
         } catch {
             outcome = Self.classify(error: error)
         }
 
-        if outcome != .retry { authFailures[row.id] = nil }
         switch outcome {
         case .sent:
             onSent(kind, body)
@@ -329,7 +334,8 @@ actor RequestQueueSender {
             if kind == .initialize { gate.release() }
         case .retry:
             let attempts = row.attempts + 1
-            store.scheduleRetry(id: row.id, attempts: attempts, nextAttemptAt: clock() + backoffMs(attempts: attempts))
+            store.scheduleRetry(id: row.id, attempts: attempts, nextAttemptAt: clock() + backoffMs(attempts: attempts),
+                                authFailures: authFailures)
         }
 
         #if DEBUG

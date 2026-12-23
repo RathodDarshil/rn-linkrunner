@@ -40,6 +40,8 @@ final class PushTokenQueue: @unchecked Sendable {
     private let store: EventQueueStore
     private let sent: SentPushToken
     private let lock = NSLock()
+    /// What the last queued token was for; guarded by lock.
+    private var lastQueuedKey: String?
 
     init(store: EventQueueStore, sent: SentPushToken = SentPushToken()) {
         self.store = store
@@ -49,7 +51,10 @@ final class PushTokenQueue: @unchecked Sendable {
     /// `insert` runs under the lock, so two calls with the same token never both queue it.
     func queueIfNeeded(_ body: SendableDictionary, projectToken: String?, insert: () -> Void) {
         lock.lock(); defer { lock.unlock() }
-        if needsSending(body, projectToken: projectToken) { insert() }
+        let key = Self.key(body, projectToken: projectToken)
+        guard needsSending(body, key: key) else { return }
+        insert()
+        lastQueuedKey = key
     }
 
     /// Call before the row is deleted, so the token is always known from the queue or from here.
@@ -58,15 +63,20 @@ final class PushTokenQueue: @unchecked Sendable {
         sent.onSent(key)
     }
 
-    private func needsSending(_ body: SendableDictionary, projectToken: String?) -> Bool {
-        if let row = store.newest(kind: QueuedRequestKind.pushToken.rawValue) {
+    /// A failed check sends the token.
+    private func needsSending(_ body: SendableDictionary, key: String?) -> Bool {
+        guard let key = key else { return true }
+        let newest: QueuedRequest?
+        do { newest = try store.newest(kind: QueuedRequestKind.pushToken.rawValue) } catch { return true }
+        if let row = newest {
+            // A row being sent right now can still be for the previous project.
+            if let queued = lastQueuedKey, queued != key { return true }
             let waiting = (try? JSONSerialization.jsonObject(with: Data(row.payload.utf8))) as? SendableDictionary
             return !["push_token", "install_instance_id"].allSatisfy { field in
                 guard let value = body[field] as? String else { return false }
                 return waiting?[field] as? String == value
             }
         }
-        guard let key = Self.key(body, projectToken: projectToken) else { return true }
         return !sent.isCurrent(key)
     }
 

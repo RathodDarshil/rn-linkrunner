@@ -83,9 +83,10 @@ final class AttributionAnswers: @unchecked Sendable {
         defaults.set(key, forKey: Self.answerForKey)
     }
 
-    /// Once per app open, and only if the app is still on screen when the delay ends.
+    /// Once per app open, and only if the app is still on screen and nothing was cleared when the delay ends.
     private func refreshLater(_ key: String, _ fetch: @escaping Fetch) {
         let open = currentOpen()
+        let clearsBefore = clearCount()
         lock.lock()
         let alreadyRefreshed = refreshedOpen == open
         refreshedOpen = open
@@ -93,7 +94,7 @@ final class AttributionAnswers: @unchecked Sendable {
         guard !alreadyRefreshed else { return }
         Task {
             try? await Task.sleep(nanoseconds: refreshDelayMs() * 1_000_000)
-            guard currentOpen() == open, await isOnScreen() else { return }
+            guard currentOpen() == open, clearCount() == clearsBefore, await isOnScreen() else { return }
             _ = try? await fetchAndSave(key, fetch)
         }
     }

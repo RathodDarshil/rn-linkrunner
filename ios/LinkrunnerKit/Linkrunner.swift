@@ -411,6 +411,8 @@ public class LinkrunnerSDK: @unchecked Sendable {
         } else {
             await initGate.waitUntilOpen(installId: installInstanceId, timeoutMs: LinkrunnerSDK.INITIALIZE_WAIT_MS)
         }
+        // A background task can end the app right after this returns, so the calls made before it must be on disk.
+        await heldRequests.waitUntilSaved()
     }
     
     /// Signing is configured before the token is set, since the token is what lets the queue send.
