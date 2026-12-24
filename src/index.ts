@@ -103,11 +103,6 @@ class Linkrunner {
     data?: { [key: string]: any };
     user_data: UserData & { id: string };
   }) {
-    if (!this.token) {
-      console.error('Linkrunner: Signup failed, token not initialized');
-      return;
-    }
-
     // Validate user_data has required id field
     if (!user_data || !user_data.id) {
       console.error('Linkrunner: User data with id is required');
@@ -137,11 +132,6 @@ class Linkrunner {
    * on those tools' profiles.
    */
   async setUserData(user_data: UserData) {
-    if (!this.token) {
-      console.error('Linkrunner: Set user data failed, token not initialized');
-      return;
-    }
-
     try {
       const result = await LinkrunnerSDKModule.setUserData(user_data);
 
@@ -185,13 +175,6 @@ class Linkrunner {
       | 'PAYMENT_CANCELLED';
     eventData?: Record<string, any>;
   }) {
-    if (!this.token) {
-      console.error(
-        'Linkrunner: Payment capture failed, token not initialized'
-      );
-      return;
-    }
-
     if (!paymentId || paymentId.trim().length === 0) {
       const error = new Error(
         'Linkrunner: paymentId is required to capture a payment'
@@ -230,13 +213,6 @@ class Linkrunner {
     paymentId?: string;
     userId: string;
   }) {
-    if (!this.token) {
-      console.error(
-        'Linkrunner: Payment removal failed, token not initialized'
-      );
-      return;
-    }
-
     try {
       const paymentData = {
         paymentId: paymentId || '',
@@ -276,11 +252,6 @@ class Linkrunner {
       }
     }
 
-    if (!this.token) {
-      console.error('Linkrunner: Track event failed, token not initialized');
-      return;
-    }
-
     if (!eventName) {
       return console.error('Linkrunner: Event name is required');
     }
@@ -306,13 +277,6 @@ class Linkrunner {
   async setAdditionalData(
     integrationData: IntegrationData
   ): Promise<void | any> {
-    if (!this.token) {
-      console.error(
-        'Linkrunner: Setting integration data failed, token not initialized'
-      );
-      return;
-    }
-
     if (!integrationData || Object.keys(integrationData).length === 0) {
       console.error('Linkrunner: Integration data is required');
       return;
@@ -461,13 +425,6 @@ class Linkrunner {
   }
 
   async setPushToken(pushToken: string): Promise<void> {
-    if (!this.token) {
-      console.error(
-        'Linkrunner: Setting push token failed, token not initialized'
-      );
-      return;
-    }
-
     if (!pushToken || pushToken.trim().length === 0) {
       throw new Error('Push token cannot be empty');
     }
@@ -485,13 +442,6 @@ class Linkrunner {
   }
 
   async setCustomerUserId(userId: string): Promise<void> {
-    if (!this.token) {
-      console.error(
-        'Linkrunner: Setting customer user ID failed, token not initialized'
-      );
-      return;
-    }
-
     if (!userId || userId.trim().length === 0) {
       throw new Error('Customer user ID cannot be empty');
     }

@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.4.0] - 2026-12-23
+
+### Changed
+
+- Android SDK bumped to `io.linkrunner:android-sdk:5.4.0` and iOS SDK to `LinkrunnerKit` 5.4.0:
+  - `init` is sent once per app open. An `init` called while the app is in the background (a push, a background job) waits in memory and is sent when the app is opened. The first `init` after an install is always sent right away. App opens, active users and retention will be lower for apps that receive many pushes, because pushes were counted as app opens before.
+  - Every request also sends the project token and install id as headers, `X-LR-Project-Token` and `X-LR-Install-Id`. Request bodies and signatures are unchanged.
+  - Android: requests share one connection while it is open, instead of making a new one each time.
+  - Android: plain events are also sent by the background job, so they no longer wait for the next app open.
+  - Events that are already waiting are sent together, up to 50 in one request, for example after being offline or when an app tracks several at once. An event that is waiting alone is sent right away as before.
+  - Events and payments carry the time the app tracked them and the time they are sent, so one that is sent late can be dated correctly once the server reads them.
+  - A failed request is tried again after a random wait of up to 30 seconds, doubling up to 5 minutes, instead of every device coming back after 1 second. `Retry-After` from the server is followed.
+  - Every event gets an `event_id` when you don't pass one, so an event that is sent twice is counted once.
+  - `setUserData` and `setAdditionalData` skip data the server already has. They are sent again when something changed, after `signup` or a deep link, and once 24 hours have passed. In the first 24 hours after install every call is sent.
+  - `setPushToken` skips a push token the server already has, or that is already waiting to be sent. It is sent again when the push token, project token or install id changes, and once 7 days have passed since it was last sent.
+  - `getAttributionData` returns the answer saved on the device when the app is in the background, and once an answer was received 24 hours or more after install. With nothing saved it asks the server, as before.
+
+### Fixed
+
+- `trackEvent`, `signup`, `setUserData`, `setCustomerUserId`, `setAdditionalData`, `setPushToken`, `capturePayment` and `removePayment` called before `init` are kept in memory and sent after it. Before, they were logged as an error and dropped.
+- iOS: `signup`, `setUserData`, `trackEvent`, `capturePayment` and `removePayment` now finish once the request is saved, as on Android, so awaiting them keeps their order. Before, they returned at once. A missing user id, amount or payment id is now reported as an error instead of only being logged. `init` still returns at once on iOS.
+- Requests saved for one project are never sent to another. After `init` with a different token they wait on the device until that project is used again, for up to 7 days.
+
+Run `pod install` and a native rebuild after upgrading.
+
 ## [4.3.3] - 2026-12-14
 
 ### Fixed

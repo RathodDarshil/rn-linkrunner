@@ -7,15 +7,27 @@
 RCT_EXTERN_METHOD(initializeSDK:(NSDictionary *)dict)
 
 RCT_EXTERN_METHOD(signup:(NSDictionary *)userData
-                  data:(NSDictionary *)data)
+                  data:(NSDictionary *)data
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(setUserData:(NSDictionary *)userData)
+RCT_EXTERN_METHOD(setUserData:(NSDictionary *)userData
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(trackEvent:(NSString *)eventName eventData:(NSDictionary *)eventData eventId:(NSString *)eventId)
+RCT_EXTERN_METHOD(trackEvent:(NSString *)eventName
+                  eventData:(NSDictionary *)eventData
+                  eventId:(NSString *)eventId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(capturePayment:(NSDictionary *)paymentData)
+RCT_EXTERN_METHOD(capturePayment:(NSDictionary *)paymentData
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(removePayment:(NSDictionary *)paymentData)
+RCT_EXTERN_METHOD(removePayment:(NSDictionary *)paymentData
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 
 RCT_EXTERN_METHOD(enablePIIHashing:(BOOL)enabled)
 
