@@ -263,9 +263,9 @@ public class LinkrunnerSDK: @unchecked Sendable {
             tokenProvider: { [weak self] in self?.token },
             installIdProvider: { [weak self] in await self?.getLinkRunnerInstallInstanceId() ?? "" },
             enrich: { [weak self] body, endpoint in self?.withMetaAnonymousId(body, endpoint: endpoint) ?? body },
-            onResponse: { [weak self] kind, response in
+            onResponses: { [weak self] kind, responses in
                 guard let source = kind.skanSource else { return }
-                await self?.processSKANResponse(response, source: source)
+                await self?.processSKANResponses(responses, source: source)
             },
             onSent: { kind, body in repeatedCalls.onAccepted(kind, body: body) },
             firstInitPending: { UserDefaults.standard.bool(forKey: LinkrunnerSDK.FIRST_INIT_PENDING_KEY) }
@@ -897,7 +897,7 @@ public class LinkrunnerSDK: @unchecked Sendable {
             #endif
             
             // Process SKAN conversion values from response if present
-            await processSKANResponse(response, source: "deeplink")
+            await processSKANResponses([response], source: "deeplink")
             
             if let data = response["data"] as? SendableDictionary {
                 return LRDeeplinkResponse(dictionary: data)
@@ -1532,51 +1532,52 @@ extension LinkrunnerSDK {
     
     // MARK: - SKAN Response Processing
     
-    private func processSKANResponse(_ response: SendableDictionary, source: String) async {
+    private func processSKANResponses(_ responses: [SendableDictionary], source: String) async {
         // Privacy mode keeps the app out of ad-network attribution APIs.
         if privacyMode { return }
         // Process SKAN data in background to avoid blocking main thread
         Task.detached(priority: .utility) {
-
-            #if DEBUG
-            print("LinkrunnerKit: Processing SKAN response from \(source)")
-            print("LinkrunnerKit: Response: \(response)")
-            #endif
-
-            let response = response["data"] as? SendableDictionary ?? [:]
-            // Extract SKAN conversion values from response
-            guard let fineValue = response["fine_conversion_value"] as? Int else {
-                return // No SKAN data in response
+            // One after the other, so a later event's value is never replaced by an earlier one's.
+            for response in responses {
+                await Self.updateConversionValue(from: response, source: source)
             }
-
-            
-            let coarseValue = response["coarse_conversion_value"] as? String
-            let lockWindow = response["lock_postback"] as? Bool ?? false
-
-            
-            #if DEBUG
-            print("LinkrunnerKit: Fine value: \(fineValue)")
-            print("LinkrunnerKit: Coarse value: \(coarseValue)")
-            print("LinkrunnerKit: Lock window: \(lockWindow)")
-            print("LinkrunnerKit: Received SKAN values from \(source): fine=\(fineValue), coarse=\(coarseValue ?? "nil"), lock=\(lockWindow)")
-            #endif
-            
-            // Update conversion value through SKAN service
-            let success = await SKAdNetworkService.shared.updateConversionValue(
-                fineValue: fineValue,
-                coarseValue: coarseValue,
-                lockWindow: lockWindow,
-                source: source
-            )
-            
-            #if DEBUG
-            if success {
-                print("LinkrunnerKit: Successfully updated SKAN conversion value from \(source)")
-            } else {
-                print("LinkrunnerKit: Failed to update SKAN conversion value from \(source)")
-            }
-            #endif
         }
+    }
+
+    private static func updateConversionValue(from response: SendableDictionary, source: String) async {
+        #if DEBUG
+        print("LinkrunnerKit: Processing SKAN response from \(source)")
+        print("LinkrunnerKit: Response: \(response)")
+        #endif
+
+        let response = response["data"] as? SendableDictionary ?? [:]
+        // Extract SKAN conversion values from response
+        guard let fineValue = response["fine_conversion_value"] as? Int else {
+            return // No SKAN data in response
+        }
+
+        let coarseValue = response["coarse_conversion_value"] as? String
+        let lockWindow = response["lock_postback"] as? Bool ?? false
+
+        #if DEBUG
+        print("LinkrunnerKit: Received SKAN values from \(source): fine=\(fineValue), coarse=\(coarseValue ?? "nil"), lock=\(lockWindow)")
+        #endif
+
+        // Update conversion value through SKAN service
+        let success = await SKAdNetworkService.shared.updateConversionValue(
+            fineValue: fineValue,
+            coarseValue: coarseValue,
+            lockWindow: lockWindow,
+            source: source
+        )
+
+        #if DEBUG
+        if success {
+            print("LinkrunnerKit: Successfully updated SKAN conversion value from \(source)")
+        } else {
+            print("LinkrunnerKit: Failed to update SKAN conversion value from \(source)")
+        }
+        #endif
     }
 }
 

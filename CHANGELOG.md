@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Every request also sends the project token and install id as headers, `X-LR-Project-Token` and `X-LR-Install-Id`. Request bodies and signatures are unchanged.
   - Android: requests share one connection while it is open, instead of making a new one each time.
   - Android: plain events are also sent by the background job, so they no longer wait for the next app open.
+  - Events that are already waiting are sent together, up to 50 in one request, for example after being offline or when an app tracks several at once. An event that is waiting alone is sent right away as before.
   - Events and payments carry the time the app tracked them and the time they are sent, so one that is sent late can be dated correctly once the server reads them.
   - A failed request is tried again after a random wait of up to 30 seconds, doubling up to 5 minutes, instead of every device coming back after 1 second. `Retry-After` from the server is followed.
   - Every event gets an `event_id` when you don't pass one, so an event that is sent twice is counted once.

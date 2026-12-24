@@ -148,14 +148,15 @@ final class EventQueueStore: @unchecked Sendable {
         return sqlite3_step(stmt) == SQLITE_DONE ? sqlite3_last_insert_rowid(db) : nil
     }
 
-    func delete(id: Int64) {
+    func delete(id: Int64) { delete(ids: [id]) }
+
+    func delete(ids: [Int64]) {
         lock.lock(); defer { lock.unlock() }
-        let id = movedIds.removeValue(forKey: id) ?? id
-        if id < 0 {
-            memory.removeAll { $0.id == id }
-            return
-        }
-        pendingDeletes.insert(id)
+        let ids = Set(ids.map { movedIds.removeValue(forKey: $0) ?? $0 })
+        memory.removeAll { ids.contains($0.id) }
+        let saved = ids.filter { $0 > 0 }
+        guard !saved.isEmpty else { return }
+        pendingDeletes.formUnion(saved)
         guard let db = openIfNeeded() else { return }
         if !deletePending(db) { closeForNow() }
     }
@@ -222,6 +223,21 @@ final class EventQueueStore: @unchecked Sendable {
         return saved ?? memory.first { isReadable($0) && (kind == nil || $0.kind == kind) }
     }
 
+    /// The oldest rows while they are of this kind and fit in both limits. The first one is always returned.
+    func leading(kind: String, maxRows: Int, maxBytes: Int) -> [QueuedRequest] {
+        lock.lock(); defer { lock.unlock() }
+        var bytes = 0
+        var taken = 0
+        let fits = { (row: QueuedRequest) -> Bool in
+            bytes += row.payload.utf8.count
+            taken += 1
+            return row.kind == kind && (taken == 1 || bytes <= maxBytes)
+        }
+        // Memory has rows only while the database is closed.
+        if let saved = try? rows(kinds: nil, newest: false, limit: maxRows, while: fits) { return saved }
+        return Array(memory.filter(isReadable).prefix(maxRows).prefix(while: fits))
+    }
+
     /// The row of these kinds that was saved last. Throws when the database cannot be read.
     func newest(kinds: [String]) throws -> QueuedRequest? {
         lock.lock(); defer { lock.unlock() }
@@ -231,18 +247,23 @@ final class EventQueueStore: @unchecked Sendable {
     }
 
     private func row(kinds: [String]?, newest: Bool) throws -> QueuedRequest? {
+        try rows(kinds: kinds, newest: newest, limit: 1).first
+    }
+
+    private func rows(kinds: [String]?, newest: Bool, limit: Int, while fits: (QueuedRequest) -> Bool = { _ in true }) throws -> [QueuedRequest] {
         guard let db = openIfNeeded() else { throw QueueUnavailable() }
         var sql = "SELECT id, kind, payload, created_at, attempts, next_attempt_at, priority, auth_failures, project FROM queue WHERE \(readable)"
         if let kinds = kinds { sql += " AND kind IN (\(kinds.map { _ in "?" }.joined(separator: ",")))" }
-        sql += " ORDER BY id \(newest ? "DESC" : "ASC") LIMIT \(pendingDeletes.count + 1)"
+        sql += " ORDER BY id \(newest ? "DESC" : "ASC") LIMIT \(pendingDeletes.count + limit)"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw QueueUnavailable() }
         for (i, kind) in (kinds ?? []).enumerated() { bindText(stmt, Int32(i + 1), kind) }
+        var found: [QueuedRequest] = []
         var status = sqlite3_step(stmt)
         while status == SQLITE_ROW {
             if !pendingDeletes.contains(sqlite3_column_int64(stmt, 0)) {
-                return QueuedRequest(
+                let row = QueuedRequest(
                     id: sqlite3_column_int64(stmt, 0),
                     kind: String(cString: sqlite3_column_text(stmt, 1)),
                     payload: String(cString: sqlite3_column_text(stmt, 2)),
@@ -253,11 +274,14 @@ final class EventQueueStore: @unchecked Sendable {
                     authFailures: Int(sqlite3_column_int(stmt, 7)),
                     project: sqlite3_column_text(stmt, 8).map { String(cString: $0) }
                 )
+                guard fits(row) else { return found }
+                found.append(row)
+                if found.count == limit { return found }
             }
             status = sqlite3_step(stmt)
         }
         guard status == SQLITE_DONE else { throw QueueUnavailable() }
-        return nil
+        return found
     }
 
     /// A hash holds only letters and digits, so it is safe inside the query.
