@@ -14,6 +14,7 @@ class LinkrunnerRNBridge: NSObject {
     
     // MARK: - Native SDK Method Wrappers
     
+    // Returns nothing, so the app never waits here: `initialize` can take 30 seconds with no network.
     @objc func initializeSDK(_ dict: NSDictionary) -> Void {
         guard let token = dict["token"] as? String else {
             print("Linkrunner: token is required")
@@ -37,9 +38,9 @@ class LinkrunnerRNBridge: NSObject {
         }
     }
 
-    @objc func signup(_ userData: NSDictionary, data: NSDictionary? = nil) -> Void {
+    @objc func signup(_ userData: NSDictionary, data: NSDictionary?, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) -> Void {
         guard let id = userData["id"] as? String else {
-            print("Linkrunner: User ID is required")
+            reject("SIGNUP_ERROR", "User ID is required", nil)
             return
         }
         
@@ -61,23 +62,12 @@ class LinkrunnerRNBridge: NSObject {
         )
         
         Task {
-            do {
-                if #available(iOS 15.0, *) {
-                    try await linkrunnerSDK.signup(
-                        userData: userDataObj,
-                        additionalData: data as? [String: Any]
-                    )
-                    return
-                } else {
-                    print("UNSUPPORTED_VERSION: iOS 15.0 or later is required")
-                }
-            } catch {
-                print("SIGNUP_ERROR", "Failed to complete signup: \(error.localizedDescription)", error)
-            }
+            await linkrunnerSDK.signup(userData: userDataObj, additionalData: data as? [String: Any])
+            resolve(nil)
         }
     }
     
-    @objc func setUserData(_ userData: NSDictionary) -> Void {
+    @objc func setUserData(_ userData: NSDictionary, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) -> Void {
         // id is optional here (LIN-3534): setUserData can run right after init.
         let userDataObj = UserData(
             id: userData["id"] as? String,
@@ -97,31 +87,21 @@ class LinkrunnerRNBridge: NSObject {
         )
         
         Task {
-            do {
-                try await linkrunnerSDK.setUserData(userDataObj)
-                print("Linkrunner: User data set successfully")
-            } catch {
-                print("Linkrunner: Failed to set user data: \(error)")
-            }
+            await linkrunnerSDK.setUserData(userDataObj)
+            resolve(nil)
         }
     }
     
-    @objc func trackEvent(_ eventName: NSString, eventData: NSDictionary?, eventId: NSString?) -> Void {
+    @objc func trackEvent(_ eventName: NSString, eventData: NSDictionary?, eventId: NSString?, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) -> Void {
         Task {
-            do {
-                let finalEventData = eventData as? [String: Any]
-                let eventIdString = eventId as String?
-                try await linkrunnerSDK.trackEvent(eventName: eventName as String, eventData: finalEventData, eventId: eventIdString)
-                print("Linkrunner: Event tracked successfully")
-            } catch {
-                print("Linkrunner: Failed to track event: \(error)")
-            }
+            await linkrunnerSDK.trackEvent(eventName: eventName as String, eventData: eventData as? [String: Any], eventId: eventId as String?)
+            resolve(nil)
         }
     }
     
-    @objc func capturePayment(_ paymentData: NSDictionary) -> Void {
+    @objc func capturePayment(_ paymentData: NSDictionary, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) -> Void {
         guard let amount = paymentData["amount"] as? Double else {
-            print("Linkrunner: amount is required for payment capture")
+            reject("PAYMENT_ERROR", "amount is required for payment capture", nil)
             return
         }
 
@@ -131,7 +111,7 @@ class LinkrunnerRNBridge: NSObject {
         // without it. Bail out here rather than passing an empty string, so the
         // caller sees the same behaviour the native SDK documents.
         guard let paymentId = paymentData["paymentId"] as? String, !paymentId.isEmpty else {
-            print("Linkrunner: paymentId is required for payment capture")
+            reject("PAYMENT_ERROR", "paymentId is required for payment capture", nil)
             return
         }
 
@@ -144,37 +124,29 @@ class LinkrunnerRNBridge: NSObject {
         let paymentStatus = PaymentStatus(rawValue: statusString) ?? .completed
 
         Task {
-            do {
-                try await linkrunnerSDK.capturePayment(
-                    amount: amount,
-                    userId: userId,
-                    paymentId: paymentId,
-                    type: paymentType,
-                    status: paymentStatus,
-                    eventData: eventData
-                )
-                print("Linkrunner: Payment captured successfully")
-            } catch {
-                print("Linkrunner: Failed to capture payment: \(error)")
-            }
+            await linkrunnerSDK.capturePayment(
+                amount: amount,
+                userId: userId,
+                paymentId: paymentId,
+                type: paymentType,
+                status: paymentStatus,
+                eventData: eventData
+            )
+            resolve(nil)
         }
     }
     
-    @objc func removePayment(_ paymentData: NSDictionary) -> Void {
+    @objc func removePayment(_ paymentData: NSDictionary, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) -> Void {
         guard let userId = paymentData["userId"] as? String else {
-            print("Linkrunner: userId is required for payment removal")
+            reject("REMOVE_PAYMENT_ERROR", "userId is required for payment removal", nil)
             return
         }
         
         let paymentId = paymentData["paymentId"] as? String
         
         Task {
-            do {
-                try await linkrunnerSDK.removePayment(userId: userId, paymentId: paymentId)
-                print("Linkrunner: Payment removed successfully")
-            } catch {
-                print("Linkrunner: Failed to remove payment: \(error)")
-            }
+            await linkrunnerSDK.removePayment(userId: userId, paymentId: paymentId)
+            resolve(nil)
         }
     }
     
